@@ -48,6 +48,8 @@ struct mxl214_state {
 	bool three_wire;
 	bool initialized;
 	bool removed;
+	/* Set when the chip never ACKed on I2C after the last reset pulse. */
+	bool reset_no_ack;
 };
 
 struct mxl214_xpt_readback {

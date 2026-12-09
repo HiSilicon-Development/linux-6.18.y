@@ -1060,6 +1060,14 @@ static int mxl214_probe(struct i2c_client *client)
 	}
 	ret = mxl214_hw_init_locked(state);
 	if (ret) {
+		/*
+		 * A chip that is still silent on I2C after the reset window is
+		 * most likely not fully powered yet (cold boot).  Defer so the
+		 * driver core retries instead of leaving the DVB path dead for
+		 * the whole boot.
+		 */
+		if (state->reset_no_ack)
+			ret = -EPROBE_DEFER;
 		mxl214_free_device_id(state->device_id);
 		kref_put(&state->refcount, mxl214_free_state);
 		return dev_err_probe(&client->dev, ret,

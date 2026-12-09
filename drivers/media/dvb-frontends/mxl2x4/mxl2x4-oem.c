@@ -92,22 +92,29 @@ static int mxl2x4_i2c_read(struct mxl214_state *state,
 				       data_size, true);
 }
 
+/*
+ * On a cold power-up the MxL214 can take well over 500 ms after its reset
+ * is released before it ACKs on I2C (seen on DVB-IP1001 when the probe runs
+ * about 4 s after power-on), so keep polling for a generous window.
+ */
+#define MXL214_READY_POLL_MS		50
+#define MXL214_READY_TIMEOUT_MS		2500
+
 static int mxl214_wait_ready(struct mxl214_state *state)
 {
-	static const unsigned int delays_ms[] = { 50, 100, 350 };
 	u8 command[] = { 0xff, 0xfb, 0x60, 0xe8 };
 	u8 data[2];
 	unsigned int elapsed = 0;
-	unsigned int i;
 	int ret = -ENXIO;
 
-	for (i = 0; i < ARRAY_SIZE(delays_ms); i++) {
-		msleep(delays_ms[i]);
-		elapsed += delays_ms[i];
+	state->reset_no_ack = false;
+	while (elapsed < MXL214_READY_TIMEOUT_MS) {
+		msleep(MXL214_READY_POLL_MS);
+		elapsed += MXL214_READY_POLL_MS;
 		ret = mxl2x4_i2c_read_xfer(state, command, sizeof(command),
 					     data, sizeof(data), false);
 		if (!ret) {
-			if (i)
+			if (elapsed > MXL214_READY_POLL_MS)
 				dev_info(&state->client->dev,
 					 "I2C became ready %u ms after reset\n",
 					 elapsed);
@@ -115,6 +122,7 @@ static int mxl214_wait_ready(struct mxl214_state *state)
 		}
 	}
 
+	state->reset_no_ack = true;
 	dev_err(&state->client->dev,
 		"I2C did not become ready within %u ms after reset: %d\n",
 		elapsed, ret);
