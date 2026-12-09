@@ -88,6 +88,11 @@
 			0x0e0 MUX_M2 /* I2C1_SDA, pin 56 */
 			0x0e4 MUX_M2 /* I2C1_SCL, pin 57 */
 		>;
+		/* No external pull-ups on I2C1; use the CV200 internal ones (as 1006). */
+		pinctrl-single,bias-pulldown = <PINCTRL_PULLDOWN(0, 1, 0, 1)>;
+		pinctrl-single,bias-pullup = <PINCTRL_PULLUP(1, 1, 0, 1)>;
+		pinctrl-single,slew-rate = <PINCTRL_SLEW_RATE(1, 1)>;
+		pinctrl-single,drive-strength = <PINCTRL_DRV_STRENGTH(0x3, 0xf)>;
 	};
 
 	ip1001_mxl214_reset_pin: ip1001-mxl214-reset-pin {
