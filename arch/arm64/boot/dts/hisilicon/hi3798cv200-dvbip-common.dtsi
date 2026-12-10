@@ -43,6 +43,17 @@
 		reg = <0x0 0x0 0x0 0x80000000>;
 	};
 
+	leds {
+		compatible = "gpio-leds";
+
+		lock-indicator {
+			label = "dvbip:lock";
+			/* Front-panel lock LED (ro.ccdt.fp.displed_pin=43 -> GPIO5_3). */
+			gpios = <&gpio5 3 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+	};
+
 
 	hdmi-connector {
 		compatible = "hdmi-connector";
