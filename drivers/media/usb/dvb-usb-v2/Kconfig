@@ -188,6 +188,20 @@ config DVB_USB_AVL6381
 	  exclusive with DVB_USB_AF9035, whose generic IT9303 binding claims
 	  USB ID 048d:9306.
 
+config DVB_USB_IT930X_RQD8008
+	tristate "Runqida RQD8008 DVB-S/S2/S2X (IT9303 + M88RS6060 / AVL6261+RT710)"
+	depends on DVB_USB_V2
+	depends on DVB_USB_AF9035 = n
+	select DVB_M88RS6060 if MEDIA_SUBDRV_AUTOSELECT
+	select DVB_AVL6261 if MEDIA_SUBDRV_AUTOSELECT
+	select MEDIA_TUNER_RT710 if MEDIA_SUBDRV_AUTOSELECT
+	help
+	  Say Y here to support the Runqida RQD8008 DVB-S/S2/S2X USB
+	  receivers built on the ITE IT9303 bridge (048d:9306) with either
+	  dual Montage M88RS6060 demodulators/tuners or Availink AVL6261
+	  demodulators paired with Rafael Micro RT710 tuners. Coexists with
+	  DVB_USB_AVL6381 by verifying demodulator chip/family ID during probe.
+
 config DVB_USB_HD2312
 	tristate "HDIC HD2312 DTMB USB2.0 support"
 	depends on DVB_USB_V2
