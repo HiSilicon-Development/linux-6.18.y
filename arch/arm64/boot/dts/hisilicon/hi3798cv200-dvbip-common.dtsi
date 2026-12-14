@@ -295,17 +295,26 @@
 				};
 
 				cv200_cpu_passive: cpu-passive {
-					temperature = <80000>;
+					temperature = <85000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				cv200_cpu_hot: cpu-hot {
+					temperature = <95000>;
 					hysteresis = <5000>;
 					type = "passive";
 				};
 			};
 
 			dvbip_cooling_maps: cooling-maps {
-				map-cpu {
+				map-cpu-soft {
 					trip = <&cv200_cpu_passive>;
-					cooling-device = <&cpu0 THERMAL_NO_LIMIT
-							       THERMAL_NO_LIMIT>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT 2>;
+				};
+				map-cpu-hard {
+					trip = <&cv200_cpu_hot>;
+					cooling-device = <&cpu0 2 THERMAL_NO_LIMIT>;
 				};
 				map-gpu {
 					trip = <&gpu_target>;
