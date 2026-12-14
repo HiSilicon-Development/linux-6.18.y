@@ -45,6 +45,7 @@
 #include <drm/drm_modeset_lock.h>
 #include <drm/display/drm_hdcp_helper.h>
 #include <drm/bridge/histb-hdmi.h>
+#include <drm/display/drm_hdmi_helper.h>
 #include <drm/display/drm_hdmi_state_helper.h>
 #include <drm/display/drm_scdc_helper.h>
 
@@ -2246,6 +2247,58 @@ static bool histb_hdmi_sink_bt2020(struct drm_connector *connector, bool rgb)
 	return false;
 }
 
+static bool histb_hdmi_hdr_try_yuv420(struct drm_bridge *bridge,
+				    struct drm_connector *connector,
+				    struct drm_connector_state *conn_state,
+				    const struct drm_display_mode *mode)
+{
+	const struct drm_display_info *info = &connector->display_info;
+	unsigned int max_bpc, bpc;
+
+	if (connector->color_format_property &&
+	    conn_state->color_format != DRM_CONNECTOR_COLOR_FORMAT_AUTO)
+		return false;
+	if (!connector->ycbcr_420_allowed ||
+	    !(info->color_formats & DRM_COLOR_FORMAT_YCBCR420) ||
+	    !drm_mode_is_420(info, mode) ||
+	    !histb_hdmi_sink_bt2020(connector, false))
+		return false;
+
+	max_bpc = connector->color_format_property ?
+		  conn_state->max_requested_bpc : conn_state->max_bpc;
+	max_bpc = clamp_t(unsigned int, max_bpc, 8, connector->max_bpc);
+	max_bpc = min(max_bpc, 12U) & ~1U;
+
+	for (bpc = max_bpc; bpc >= 10; bpc -= 2) {
+		unsigned long long clock;
+
+		if (bpc == 12 &&
+		    !(info->hdmi.y420_dc_modes & DRM_EDID_YCBCR420_DC_36))
+			continue;
+		if (bpc == 10 &&
+		    !(info->hdmi.y420_dc_modes & DRM_EDID_YCBCR420_DC_30))
+			continue;
+
+		clock = drm_hdmi_compute_mode_clock(mode, bpc,
+						    HDMI_COLORSPACE_YUV420);
+		if (!clock)
+			continue;
+		if (info->max_tmds_clock &&
+		    clock > (unsigned long long)info->max_tmds_clock * 1000)
+			continue;
+		if (histb_hdmi_tmds_char_rate_valid(bridge, mode, clock) !=
+		    MODE_OK)
+			continue;
+
+		conn_state->hdmi.output_format = HDMI_COLORSPACE_YUV420;
+		conn_state->hdmi.output_bpc = bpc;
+		conn_state->hdmi.tmds_char_rate = clock;
+		return true;
+	}
+
+	return false;
+}
+
 static int histb_hdmi_bridge_atomic_check(struct drm_bridge *bridge,
 					  struct drm_bridge_state *bridge_state,
 					  struct drm_crtc_state *crtc_state,
@@ -2298,6 +2351,15 @@ static int histb_hdmi_bridge_atomic_check(struct drm_bridge *bridge,
 						     bridge_state->base.state);
 	if (ret)
 		return ret;
+	/* The DRM HDMI helper prefers 8-bit RGB over subsampled >=10-bit
+	 * modes when 10-bit RGB exceeds TMDS limits (e.g. 4K@50/60). For HDR,
+	 * promote AUTO output to >=10-bit YUV420 so 4K@50/60 HDR10/HLG works.
+	 */
+	if (conn_state->hdr_output_metadata &&
+	    conn_state->hdmi.output_bpc < 10)
+		histb_hdmi_hdr_try_yuv420(bridge, conn_state->connector,
+					  conn_state,
+					  &crtc_state->adjusted_mode);
 	if (conn_state->hdmi.tmds_char_rate > HISTB_HDMI14_MAX_TMDS_RATE &&
 	    (!conn_state->connector->display_info.hdmi.scdc.supported ||
 	     !conn_state->connector->display_info.hdmi.scdc.scrambling.supported))
@@ -2306,7 +2368,7 @@ static int histb_hdmi_bridge_atomic_check(struct drm_bridge *bridge,
 		bool rgb = conn_state->hdmi.output_format == HDMI_COLORSPACE_RGB;
 
 		if (conn_state->hdmi.output_bpc < 10 ||
-		    rgb != (conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB) ||
+		    (rgb && conn_state->colorspace != DRM_MODE_COLORIMETRY_BT2020_RGB) ||
 		    !histb_hdmi_sink_bt2020(conn_state->connector, rgb))
 			return -EINVAL;
 	}
@@ -2316,10 +2378,13 @@ static int histb_hdmi_bridge_atomic_check(struct drm_bridge *bridge,
 	if (old_state &&
 	    (!drm_connector_atomic_hdr_metadata_equal(old_state, conn_state) ||
 	     old_state->colorspace != conn_state->colorspace ||
-	     old_state->content_protection != conn_state->content_protection))
+	     old_state->content_protection != conn_state->content_protection ||
+	     old_state->hdmi.output_format != conn_state->hdmi.output_format ||
+	     old_state->hdmi.output_bpc != conn_state->hdmi.output_bpc))
 		crtc_state->mode_changed = true;
 
 	avi = &conn_state->hdmi.infoframes.avi.data.avi;
+	avi->colorspace = conn_state->hdmi.output_format;
 	if (conn_state->hdmi.output_format == HDMI_COLORSPACE_RGB) {
 		if (conn_state->hdmi.broadcast_rgb ==
 		    DRM_HDMI_BROADCAST_RGB_LIMITED)
