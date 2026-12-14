@@ -92,7 +92,7 @@
 
 		capture_cma: decoder-capture@12000000 {
 			compatible = "shared-dma-pool";
-			reg = <0x0 0x12000000 0x0 0x0a000000>;
+			reg = <0x0 0x12000000 0x0 0x0e000000>;
 			reusable;
 		};
 
