@@ -2707,6 +2707,12 @@ static void histb_vdp_resources_disable(struct histb_vdp *vdp)
 	vdp->resources_enabled = false;
 }
 
+static int histb_vdp_crtc_atomic_check(struct drm_crtc *crtc,
+				       struct drm_atomic_state *state)
+{
+	return drm_atomic_add_affected_planes(state, crtc);
+}
+
 static void histb_vdp_crtc_atomic_enable(struct drm_crtc *crtc,
 					struct drm_atomic_state *state)
 {
@@ -3662,8 +3668,12 @@ static int histb_vdp_probe(struct platform_device *pdev)
 					   NULL, NULL);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to create display pipe\n");
-	/* The simple-pipe enable hook has no atomic-state argument after swap. */
+	/*
+	 * The simple-pipe enable hook has no atomic-state argument after swap,
+	 * and its default CRTC check forbids overlay-only commits without G0.
+	 */
 	vdp->crtc_helper_funcs = *vdp->pipe.crtc.helper_private;
+	vdp->crtc_helper_funcs.atomic_check = histb_vdp_crtc_atomic_check;
 	vdp->crtc_helper_funcs.atomic_enable = histb_vdp_crtc_atomic_enable;
 	drm_crtc_helper_add(&vdp->pipe.crtc, &vdp->crtc_helper_funcs);
 	drm_encoder_helper_add(&vdp->pipe.encoder,
