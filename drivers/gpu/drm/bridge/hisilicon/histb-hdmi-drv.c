@@ -490,6 +490,9 @@ static void histb_hdmi_cec_hw_config(struct histb_hdmi *hdmi)
 			  hdmi->cec_log_addr_mask);
 	histb_hdmi_writeb(hdmi, HISTB_HDMI_CEC_CAPTURE + 4,
 			  hdmi->cec_log_addr_mask >> 8);
+	histb_hdmi_writeb(hdmi, HISTB_HDMI_CEC_TX_INIT,
+			  hdmi->cec_log_addr_mask ? __ffs(hdmi->cec_log_addr_mask) :
+			  CEC_LOG_ADDR_UNREGISTERED);
 	mod_delayed_work(system_wq, &hdmi->cec_work, msecs_to_jiffies(10));
 }
 
