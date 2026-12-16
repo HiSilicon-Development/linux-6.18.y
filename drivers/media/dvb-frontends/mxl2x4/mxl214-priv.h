@@ -24,8 +24,8 @@ struct mxl214_channel {
 	u64 block_errors;
 	u64 block_count;
 	unsigned long stats_deadline;
-	bool stats_started;
-	bool retune_restart_done;
+	u8 stats_settle;
+	u8 retune_restarts;
 	bool demod_enabled;
 	bool locked;
 	bool claimed;

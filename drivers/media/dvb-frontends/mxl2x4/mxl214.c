@@ -25,10 +25,14 @@
 #define MXL214_DEVICE_ID_COUNT	MXL_HRCLS_MAX_NUM_DEVICES
 #define MXL214_DEFAULT_TIMEOUT_MS	5000
 #define MXL214_STATS_INTERVAL_MS		500
+#define MXL214_STATS_SETTLE_POLLS		2
+#define MXL214_MAX_RETUNE_RESTARTS		3
 #define MXL214_CODEWORD_BITS		(204U * 8U)
-#define MXL214_STRENGTH_MIN_DBUV_X10	50
-#define MXL214_STRENGTH_RANGE_DBUV_X10	1000
-#define MXL214_CNR_FULL_SCALE_DB_X10	500
+/* Map DVB-C RF input window (20..80 dBuV = -88.8..-28.8 dBm) to 0..100%. */
+#define MXL214_STRENGTH_MIN_DBUV_X10	200
+#define MXL214_STRENGTH_RANGE_DBUV_X10	600
+/* Map DVB-C CNR (0..45 dB) to 0..100%. */
+#define MXL214_CNR_FULL_SCALE_DB_X10	450
 
 static DEFINE_MUTEX(mxl214_device_id_lock);
 static unsigned long mxl214_device_ids;
@@ -347,8 +351,8 @@ static void mxl214_stats_reset(struct mxl214_channel *channel)
 	channel->block_errors = 0;
 	channel->block_count = 0;
 	channel->stats_deadline = 0;
-	channel->stats_started = false;
-	channel->retune_restart_done = false;
+	channel->stats_settle = 0;
+	channel->retune_restarts = 0;
 	channel->demod_enabled = false;
 	channel->locked = false;
 }
@@ -399,7 +403,7 @@ static int mxl214_update_strength_locked(struct mxl214_channel *channel)
 		return ret;
 	}
 
-	/* Present the 5..105 dBuV cable input range as 0..100 percent. */
+	/* Present the 20..80 dBuV cable input range as 0..100% for UI bars. */
 	properties->strength.stat[0].scale = FE_SCALE_RELATIVE;
 	properties->strength.stat[0].uvalue = mxl214_strength_relative(power);
 	return 0;
@@ -420,7 +424,7 @@ static int mxl214_update_cnr_locked(struct mxl214_channel *channel)
 		return -EREMOTEIO;
 	}
 
-	/* Keep the DVBv5 and legacy DVBv3 views on the same 0..50 dB scale. */
+	/* Present 0..45 dB DVB-C CNR as 0..100% for UI bars. */
 	properties->cnr.stat[0].scale = FE_SCALE_RELATIVE;
 	properties->cnr.stat[0].uvalue = mxl214_cnr_relative(db_x10);
 	return 0;
@@ -431,14 +435,14 @@ static void mxl214_publish_counters(struct mxl214_channel *channel)
 	struct dtv_frontend_properties *properties;
 
 	properties = &channel->frontend.dtv_property_cache;
-	properties->pre_bit_error.len = 1;
-	properties->pre_bit_error.stat[0].scale = FE_SCALE_COUNTER;
-	properties->pre_bit_error.stat[0].uvalue = channel->pre_bit_errors;
-	properties->pre_bit_count.len = 1;
-	properties->pre_bit_count.stat[0].scale = FE_SCALE_COUNTER;
-	properties->pre_bit_count.stat[0].uvalue = channel->pre_bit_count;
-	properties->post_bit_error.len = 0;
-	properties->post_bit_count.len = 0;
+	properties->pre_bit_error.len = 0;
+	properties->pre_bit_count.len = 0;
+	properties->post_bit_error.len = 1;
+	properties->post_bit_error.stat[0].scale = FE_SCALE_COUNTER;
+	properties->post_bit_error.stat[0].uvalue = channel->block_errors;
+	properties->post_bit_count.len = 1;
+	properties->post_bit_count.stat[0].scale = FE_SCALE_COUNTER;
+	properties->post_bit_count.stat[0].uvalue = channel->pre_bit_count;
 	properties->block_error.len = 1;
 	properties->block_error.stat[0].scale = FE_SCALE_COUNTER;
 	properties->block_error.stat[0].uvalue = channel->block_errors;
@@ -452,13 +456,18 @@ static int mxl214_update_error_stats_locked(struct mxl214_channel *channel)
 	struct mxl214_state *state = channel->state;
 	MXL_HRCLS_DMD_STAT_CNT_T counters = { };
 	MXL_STATUS_E status;
+	u32 cw_err;
 
-	if (!channel->stats_started) {
+	/*
+	 * Discard the initial lock-up settling window so transient pre-sync
+	 * RS errors do not pollute cumulative PER / UCB counters.
+	 */
+	if (channel->stats_settle < MXL214_STATS_SETTLE_POLLS) {
 		status = MxLWare_HRCLS_API_CfgDemodErrorStatClear(
 			state->device_id, channel->id);
 		if (status != MXL_SUCCESS)
 			return -EREMOTEIO;
-		channel->stats_started = true;
+		channel->stats_settle++;
 		mxl214_publish_counters(channel);
 		return 0;
 	}
@@ -469,10 +478,14 @@ static int mxl214_update_error_stats_locked(struct mxl214_channel *channel)
 	if (status != MXL_SUCCESS)
 		return -EREMOTEIO;
 
+	if (!counters.CwReceived)
+		return 0;
+
+	cw_err = min(counters.CwErrCount, counters.CwReceived);
 	channel->pre_bit_errors += counters.CorrBits;
 	channel->pre_bit_count +=
 		(u64)counters.CwReceived * MXL214_CODEWORD_BITS;
-	channel->block_errors += counters.CwErrCount;
+	channel->block_errors += cw_err;
 	channel->block_count += counters.CwReceived;
 	mxl214_publish_counters(channel);
 	return 0;
@@ -495,12 +508,22 @@ static void mxl214_update_stats_locked(struct mxl214_channel *channel,
 		dev_dbg(&state->client->dev,
 			"channel %u RF power statistics unavailable\n",
 			channel->id);
-	ret = mxl214_update_cnr_locked(channel);
-	if (ret)
-		dev_dbg(&state->client->dev,
-			"channel %u CNR statistics unavailable\n", channel->id);
-	if (!mpeg_locked)
+	if (!mpeg_locked) {
+		channel->frontend.dtv_property_cache.cnr.stat[0].scale =
+			FE_SCALE_NOT_AVAILABLE;
 		return;
+	}
+
+	if (channel->stats_settle >= MXL214_STATS_SETTLE_POLLS) {
+		ret = mxl214_update_cnr_locked(channel);
+		if (ret)
+			dev_dbg(&state->client->dev,
+				"channel %u CNR statistics unavailable\n",
+				channel->id);
+	} else {
+		channel->frontend.dtv_property_cache.cnr.stat[0].scale =
+			FE_SCALE_NOT_AVAILABLE;
+	}
 
 	ret = mxl214_update_error_stats_locked(channel);
 	if (ret)
@@ -673,8 +696,8 @@ static int mxl214_set_frontend(struct dvb_frontend *frontend)
 			channel->id, ret);
 		goto unlock;
 	}
-	dev_info(&state->client->dev,
-		 "channel %u post-tune XPT: phys=%u core=%u oe=%u mck=%u tsclk=%u mode=%u eco=%04x/%04x\n",
+	dev_dbg(&state->client->dev,
+		"channel %u post-tune XPT: phys=%u core=%u oe=%u mck=%u tsclk=%u mode=%u eco=%04x/%04x\n",
 		 channel->id, readback.physical_output,
 		 readback.output_enable, readback.mpeg_output_enable,
 		 readback.mpeg_clock_enable, readback.ts_clock_enable,
@@ -720,7 +743,7 @@ static int mxl214_read_status(struct dvb_frontend *frontend,
 					 "demod lock query", status);
 	}
 	if (retune) {
-		if (!channel->retune_restart_done) {
+		if (channel->retune_restarts < MXL214_MAX_RETUNE_RESTARTS) {
 			status = MxLWare_HRCLS_API_CfgDemodRestart(
 				state->device_id, channel->id);
 			if (status != MXL_SUCCESS) {
@@ -729,10 +752,11 @@ static int mxl214_read_status(struct dvb_frontend *frontend,
 					"firmware-requested demod restart",
 					status);
 			}
-			channel->retune_restart_done = true;
+			channel->retune_restarts++;
 			dev_dbg(&state->client->dev,
-				"channel %u firmware requested one demod restart\n",
-				channel->id);
+				"channel %u firmware requested demod restart (%u/%u)\n",
+				channel->id, channel->retune_restarts,
+				MXL214_MAX_RETUNE_RESTARTS);
 			status = MxLWare_HRCLS_API_ReqDemodAllLockStatus(
 				state->device_id, channel->id, &qam, &fec,
 				&mpeg, &retune);
@@ -751,7 +775,7 @@ static int mxl214_read_status(struct dvb_frontend *frontend,
 	 */
 	channel->locked = qam && fec && mpeg && !retune;
 	if (!channel->locked) {
-		channel->stats_started = false;
+		channel->stats_settle = 0;
 		channel->stats_deadline = 0;
 	}
 	if (!qam || retune) {
@@ -854,7 +878,7 @@ static int mxl214_read_ber(struct dvb_frontend *frontend, u32 *ber)
 	mutex_lock(&state->lock);
 	if (channel->locked)
 		mxl214_update_stats_locked(channel, true);
-	*ber = min_t(u64, channel->pre_bit_errors, U32_MAX);
+	*ber = min_t(u64, channel->block_errors, U32_MAX);
 	mutex_unlock(&state->lock);
 	return 0;
 }
