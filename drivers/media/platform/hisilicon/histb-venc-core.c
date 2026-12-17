@@ -596,7 +596,11 @@ static int histb_venc_build_sps(struct histb_venc_ctx *ctx, u8 *data,
 	unsigned int crop_bottom = (height_mb * 16 - ctx->crop.height) / 2;
 	u8 profile_idc = histb_venc_h264_profile_idc(ctx);
 	bool cropped = crop_right || crop_bottom;
-	bool full_range = ctx->src.pix.quantization == V4L2_QUANTIZATION_FULL_RANGE;
+	const struct v4l2_pix_format *pix = &ctx->src.pix;
+	bool full_range = pix->quantization == V4L2_QUANTIZATION_FULL_RANGE;
+	/* An explicit matrix distinguishes negotiated colour from the default. */
+	bool colour_description = pix->ycbcr_enc != V4L2_YCBCR_ENC_DEFAULT;
+	bool hlg = pix->colorspace == V4L2_COLORSPACE_BT2020;
 
 	memset(data, 0, size);
 	histb_venc_put_bits(&writer, 1, 32);
@@ -645,11 +649,17 @@ static int histb_venc_build_sps(struct histb_venc_ctx *ctx, u8 *data,
 		}
 	}
 	histb_venc_put_bits(&writer, 0, 1); /* overscan_info_present */
-	histb_venc_put_bits(&writer, full_range, 1); /* video_signal_type_present */
-	if (full_range) {
+	histb_venc_put_bits(&writer, full_range || colour_description, 1);
+	if (full_range || colour_description) {
 		histb_venc_put_bits(&writer, 5, 3); /* unspecified video_format */
-		histb_venc_put_bits(&writer, 1, 1); /* video_full_range_flag */
-		histb_venc_put_bits(&writer, 0, 1); /* colour_description_present */
+		histb_venc_put_bits(&writer, full_range, 1);
+		histb_venc_put_bits(&writer, colour_description, 1);
+		if (colour_description) {
+			/* H.264 VUI code points, not V4L2 enum values. */
+			histb_venc_put_bits(&writer, hlg ? 9 : 1, 8);  /* primaries */
+			histb_venc_put_bits(&writer, hlg ? 18 : 1, 8); /* transfer */
+			histb_venc_put_bits(&writer, hlg ? 9 : 1, 8);  /* matrix */
+		}
 	}
 	histb_venc_put_bits(&writer, 0, 1); /* chroma_loc_info_present */
 	histb_venc_put_bits(&writer, 1, 1); /* timing_info_present */
@@ -2325,6 +2335,36 @@ static int histb_venc_enum_framesizes(struct file *file, void *priv,
 	return 0;
 }
 
+static void histb_venc_try_color(struct histb_venc_ctx *ctx,
+				struct v4l2_pix_format_mplane *pix)
+{
+	u32 colorspace = pix->colorspace;
+	u8 matrix = pix->ycbcr_enc;
+	u8 transfer = pix->xfer_func;
+
+	/* CV200 encodes NV12/NV21 samples without colour conversion. Only
+	 * accept colour descriptions that its H.264 SPS writer can signal. */
+	if (!ctx->venc->backend->v500_layout) {
+		if (matrix == V4L2_YCBCR_ENC_DEFAULT)
+			matrix = V4L2_MAP_YCBCR_ENC_DEFAULT(colorspace);
+		if (transfer == V4L2_XFER_FUNC_DEFAULT)
+			transfer = V4L2_MAP_XFER_FUNC_DEFAULT(colorspace);
+
+		if ((colorspace == V4L2_COLORSPACE_REC709 &&
+		     matrix == V4L2_YCBCR_ENC_709 && transfer == V4L2_XFER_FUNC_709) ||
+		    (colorspace == V4L2_COLORSPACE_BT2020 &&
+		     matrix == V4L2_YCBCR_ENC_BT2020 && transfer == V4L2_XFER_FUNC_ARIB_STD_B67)) {
+			pix->ycbcr_enc = matrix;
+			pix->xfer_func = transfer;
+			return;
+		}
+	}
+
+	pix->colorspace = V4L2_COLORSPACE_REC709;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+}
+
 static void histb_venc_try_raw_format(struct histb_venc_ctx *ctx,
 				    struct v4l2_pix_format_mplane *pix_mp)
 {
@@ -2373,14 +2413,11 @@ static void histb_venc_try_raw_format(struct histb_venc_ctx *ctx,
 				bytesperline * DIV_ROUND_UP(height, 2);
 		}
 	}
-	pix_mp->colorspace = V4L2_COLORSPACE_REC709;
-	pix_mp->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
-	/* CV200 encodes the input sample values unchanged; H.264 VUI describes
-	 * their negotiated range. The V500 path keeps its existing range. */
+	histb_venc_try_color(ctx, pix_mp);
+	/* The V500 path keeps its existing range. */
 	if (ctx->venc->backend->v500_layout ||
 	    pix_mp->quantization != V4L2_QUANTIZATION_FULL_RANGE)
 		pix_mp->quantization = V4L2_QUANTIZATION_LIM_RANGE;
-	pix_mp->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 }
 
 static void histb_venc_try_h264_format(struct histb_venc_ctx *ctx,
