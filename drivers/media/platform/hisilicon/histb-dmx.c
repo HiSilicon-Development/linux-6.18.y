@@ -183,6 +183,12 @@ struct histb_ca_sk {
 #define HISTB_ADVCA_CMD_CLEAR	3
 #define HISTB_ADVCA_CLEAR_MAGIC	0x434c5247U	/* "CLRG" */
 
+/* OTP shadow page; CA_CHIP_ID_0 is the one readable word in it. */
+/* OTP 影子页；CA_CHIP_ID_0 是其中唯一可读的字。 */
+#define HISTB_OTP_BASE		0xf8ab0000UL
+#define HISTB_OTP_SIZE		0x1000
+#define HISTB_CA_CHIP_ID	0xe8
+
 #define HISTB_REC_BUF_SET(id)		(0x8400 + (id) * 4)
 #define HISTB_DMX_REC_SET(id)		(0x84d0 + (id) * 4)
 #define HISTB_REC_BUF_ID			GENMASK(7, 0)
@@ -377,6 +383,7 @@ struct histb_dmx {
 	struct device *dev;
 	struct delayed_work partial_work;
 	void __iomem *regs;
+	void __iomem *otp_base; /* OTP shadow, chip id only. */
 	struct reset_control *reset;
 	struct clk_bulk_data core_clks[3];
 	struct histb_dmx_input inputs[HISTB_DMX_MAX_INPUTS];
@@ -485,6 +492,31 @@ static void histb_dmx_write_cw_locked(struct histb_dmx *dmx,
 
 	readl(dmx->regs + HISTB_DMX_CW_DATA);
 }
+
+/*
+ * Chip id, for user space (OSCam needs it as the payload of 80 56).
+ * 芯片唯一 ID，供用户态使用（OSCam 要把这 4 字节填进 80 56 载荷）。
+ *
+ * The OTP key window exposes CA_CHIP_ID_0 at 0xf8ab00e8.  It is the only
+ * word of that window EL1 can read - the root keys next to it come back as
+ * zero - and the value is byte-swapped: 0x5e051800 becomes 0x0018055e after
+ * swab32(), which is exactly what the card expects in 80 56.
+ * OTP 密钥窗口在 0xf8ab00e8 暴露 CA_CHIP_ID_0。它是该窗口里 EL1 唯一能
+ * 读到的字（旁边的根密钥一律读回 0），且值是字节反的：0x5e051800 经
+ * swab32() 得 0x0018055e，正是卡在 80 56 里等的那 4 字节。
+ */
+static ssize_t chip_id_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct histb_dmx *dmx = dev_get_drvdata(dev);
+
+	if (!dmx->otp_base)
+		return sysfs_emit(buf, "unavailable\n");
+
+	return sysfs_emit(buf, "%08x\n",
+			  swab32(readl(dmx->otp_base + HISTB_CA_CHIP_ID)));
+}
+static DEVICE_ATTR_RO(chip_id);
 
 static int histb_dmx_advca_load_sk(const u8 sk[16], u32 *secure_flag)
 {
@@ -2915,6 +2947,11 @@ static int histb_dmx_probe(struct platform_device *pdev)
 	if (IS_ERR(dmx->regs))
 		return PTR_ERR(dmx->regs);
 
+	/* OTP shadow is a separate 4 KiB page; not fatal if it cannot be
+	 * mapped, the demux works without it.
+	 * OTP 影子是独立的一页；映射不到也不影响解复用，只是没有 chip id。 */
+	dmx->otp_base = devm_ioremap(dev, HISTB_OTP_BASE, HISTB_OTP_SIZE);
+
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return dev_err_probe(dev, ret, "32-bit DMA is unavailable\n");
@@ -2982,6 +3019,11 @@ static int histb_dmx_probe(struct platform_device *pdev)
 	dev_info(dev,
 		 "registered %u transport stream inputs (PID copy enabled, mode0=%08x)\n",
 		 dmx->input_count, readl(dmx->regs + HISTB_DMX_MODE0));
+
+	/* Read-only chip id; failing to expose it must not fail the demux.
+	 * 只读 chip id；建不出来也不影响解复用器本身。 */
+	if (device_create_file(dev, &dev_attr_chip_id))
+		dev_warn(dev, "cannot create chip_id attribute\n");
 
 	schedule_delayed_work(&dmx->partial_work,
 			      msecs_to_jiffies(HISTB_PARTIAL_POLL_MS));
@@ -3106,6 +3148,8 @@ static void histb_dmx_remove(struct platform_device *pdev)
 {
 	struct histb_dmx *dmx = platform_get_drvdata(pdev);
 	unsigned int port;
+
+	device_remove_file(&pdev->dev, &dev_attr_chip_id);
 
 	mutex_lock(&dmx->ca_lock);
 	WRITE_ONCE(dmx->removed, true);
