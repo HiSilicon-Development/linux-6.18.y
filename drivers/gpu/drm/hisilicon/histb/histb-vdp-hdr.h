@@ -33,4 +33,18 @@ void histb_vdp_cv200_p010_to_nv15(u8 *dst, u32 dst_pitch,
  */
 void histb_vdp_cv200_hdr_bt2020_csc(void __iomem *base);
 
+#define HISTB_VDP_DV_META_MIN_LEN	71
+#define HISTB_VDP_DV_META_MAX_LEN	1023
+
+/*
+ * Hi3798CV200 TV-Led Standard Dolby Vision (RGB 8-bit tunneling) helpers.
+ * Bypasses VDM/CVM/GDM color transforms and feeds raw 10-bit V0 YCbCr through
+ * the 4:4:4->4:2:2 12-bit downsampler, hardware metadata injector, and DHD0
+ * NXG data swap into the 8-bit RGB 4:4:4 HDMI tunnel.
+ */
+void histb_vdp_cv200_dv_enable(void __iomem *base);
+void histb_vdp_cv200_dv_update_meta(void __iomem *base, dma_addr_t dma,
+				    u32 len, u8 md_id);
+void histb_vdp_cv200_dv_disable(void __iomem *base);
+
 #endif

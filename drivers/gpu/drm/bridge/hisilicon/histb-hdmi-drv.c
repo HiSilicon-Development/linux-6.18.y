@@ -403,6 +403,7 @@ struct histb_hdmi {
 	bool mode_ready;
 	bool high_tmds;
 	bool scdc_enabled;
+	u8 dv_mode;
 #if IS_ENABLED(CONFIG_CEC_CORE)
 	struct cec_adapter *cec_adap;
 	struct delayed_work cec_work;
@@ -791,8 +792,9 @@ static void histb_hdmi_configure_video_path(struct histb_hdmi *hdmi,
 			 HISTB_HDMI_VP_CSC_SAT_DISABLE;
 	u8 standard = bt2020 ? 2 :
 		histb_hdmi_colorimetry(mode) == HDMI_COLORIMETRY_ITU_601 ? 1 : 0;
-	u8 dither = bpc == 8 ? HISTB_HDMI_VP_DITHER_10_TO_8 :
-				     HISTB_HDMI_VP_DITHER_NO_CHANGE;
+	u8 dither = (bpc == 8 && !READ_ONCE(hdmi->dv_mode)) ?
+		    HISTB_HDMI_VP_DITHER_10_TO_8 :
+		    HISTB_HDMI_VP_DITHER_NO_CHANGE;
 
 	histb_hdmi_reset_video_path(hdmi);
 
@@ -1739,6 +1741,14 @@ int histb_hdmi_connector_init(struct drm_bridge *bridge,
 }
 EXPORT_SYMBOL_GPL(histb_hdmi_connector_init);
 
+void histb_hdmi_set_dolby_vision(struct drm_bridge *bridge, u8 mode)
+{
+	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
+
+	WRITE_ONCE(hdmi->dv_mode, mode);
+}
+EXPORT_SYMBOL_GPL(histb_hdmi_set_dolby_vision);
+
 static bool histb_hdmi_scdc_enable(struct histb_hdmi *hdmi,
 				   struct drm_connector *connector);
 
@@ -2062,6 +2072,70 @@ restore_selector:
 	histb_hdmi_infoframe_select(hdmi, HDMI_INFOFRAME_TYPE_AVI);
 	return ret;
 }
+static int histb_hdmi_write_dv_vsif(struct drm_bridge *bridge,
+				    const struct drm_display_mode *mode,
+				    u8 dv_mode)
+{
+	u8 buf[4 + 0x1b] = {};
+	size_t len;
+	u8 hdmi_vic = 0;
+	unsigned int i, sum = 0;
+
+	if (dv_mode == 2) {
+		/*
+		 * Dolby VSIF (OUI 0x00D046, length 0x1b): Standard TV-Led
+		 * Dolby Vision (Dolby_Vision_Signal=1, Low_Latency=0).
+		 */
+		len = 4 + 0x1b;
+		buf[0] = HDMI_INFOFRAME_TYPE_VENDOR;
+		buf[1] = 1;
+		buf[2] = 0x1b;
+		buf[4] = 0x46;
+		buf[5] = 0xd0;
+		buf[6] = 0x00;
+		buf[7] = 0x01;
+	} else {
+		/*
+		 * Standard TV-Led Dolby Vision (RGB 8-bit tunneling) uses an
+		 * HDMI 1.4b VSIF with length 0x18 (24 bytes), OUI 0x000C03,
+		 * optional 4K HDMI_VIC, and zero padding.
+		 */
+		len = 4 + 0x18;
+		switch (drm_match_cea_mode(mode)) {
+		case 95:
+			hdmi_vic = 1; /* 3840x2160@30 */
+			break;
+		case 94:
+			hdmi_vic = 2; /* 3840x2160@25 */
+			break;
+		case 93:
+			hdmi_vic = 3; /* 3840x2160@24 */
+			break;
+		case 98:
+			hdmi_vic = 4; /* 4096x2160@24 */
+			break;
+		default:
+			break;
+		}
+		buf[0] = HDMI_INFOFRAME_TYPE_VENDOR;
+		buf[1] = 1;
+		buf[2] = 0x18;
+		buf[4] = 0x03;
+		buf[5] = 0x0c;
+		buf[6] = 0x00;
+		if (hdmi_vic) {
+			buf[7] = 0x20;
+			buf[8] = hdmi_vic;
+		}
+	}
+	for (i = 0; i < len; i++)
+		sum += buf[i];
+	buf[3] = (u8)(256 - (sum & 0xff));
+
+	return histb_hdmi_write_infoframe(bridge, HDMI_INFOFRAME_TYPE_VENDOR,
+					  buf, len);
+}
+
 static int histb_hdmi_audio_program(void *data,
 				    const struct hdmi_codec_params *params)
 {
@@ -2304,6 +2378,8 @@ static int histb_hdmi_bridge_atomic_check(struct drm_bridge *bridge,
 					  struct drm_crtc_state *crtc_state,
 					  struct drm_connector_state *conn_state)
 {
+	struct histb_hdmi *hdmi = bridge_to_histb_hdmi(bridge);
+	bool dv = !!READ_ONCE(hdmi->dv_mode);
 	struct hdmi_avi_infoframe *avi;
 	int ret;
 	struct drm_connector_state *old_state =
@@ -2351,6 +2427,16 @@ static int histb_hdmi_bridge_atomic_check(struct drm_bridge *bridge,
 						     bridge_state->base.state);
 	if (ret)
 		return ret;
+	if (dv) {
+		if (conn_state->hdr_output_metadata ||
+		    !conn_state->connector->display_info.is_hdmi)
+			return -EINVAL;
+		conn_state->hdmi.output_format = HDMI_COLORSPACE_RGB;
+		conn_state->hdmi.output_bpc = 8;
+		conn_state->hdmi.tmds_char_rate =
+			drm_hdmi_compute_mode_clock(&crtc_state->adjusted_mode,
+						    8, HDMI_COLORSPACE_RGB);
+	}
 	/* The DRM HDMI helper prefers 8-bit RGB over subsampled >=10-bit
 	 * modes when 10-bit RGB exceeds TMDS limits (e.g. 4K@50/60). For HDR,
 	 * promote AUTO output to >=10-bit YUV420 so 4K@50/60 HDR10/HLG works.
@@ -2560,6 +2646,29 @@ histb_hdmi_bridge_atomic_enable(struct drm_bridge *bridge,
 				ERR_PTR(ret));
 			histb_hdmi_tmds_enable(hdmi, false);
 			return;
+		}
+		if (READ_ONCE(hdmi->dv_mode)) {
+			u8 dv_mode = READ_ONCE(hdmi->dv_mode);
+			struct drm_connector_state *conn_state =
+				drm_atomic_get_new_connector_state(state,
+								   connector);
+			struct drm_crtc_state *crtc_state =
+				conn_state && conn_state->crtc ?
+				drm_atomic_get_new_crtc_state(state,
+							      conn_state->crtc) :
+				NULL;
+
+			histb_hdmi_clear_infoframe(bridge,
+						   HDMI_INFOFRAME_TYPE_DRM);
+			if (crtc_state) {
+				ret = histb_hdmi_write_dv_vsif(
+					bridge, &crtc_state->adjusted_mode,
+					dv_mode);
+				if (ret)
+					drm_err(bridge->dev,
+						"failed to program Dolby Vision VSIF: %pe\n",
+						ERR_PTR(ret));
+			}
 		}
 		ret = histb_audio_enable(&hdmi->audio, connector);
 		if (ret)

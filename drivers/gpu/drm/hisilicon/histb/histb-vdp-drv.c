@@ -539,8 +539,11 @@ struct histb_vdp_mixer {
 struct histb_vdp_crtc_state {
 	struct drm_crtc_state base;
 	struct histb_vdp_mixer mixer;
+	struct drm_property_blob *dv_metadata;
 	u32 plane_updates;
 	bool hdr;
+	bool dv;
+	u8 dv_hdmi_mode;
 	bool inputs_failed;
 };
 
@@ -618,10 +621,15 @@ enum histb_vdp_gfx_format {
 struct histb_vdp {
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
+	struct drm_crtc_funcs crtc_funcs;
 	struct drm_crtc_helper_funcs crtc_helper_funcs;
 	struct drm_plane_helper_funcs primary_helper_funcs;
 	struct histb_vdp_overlay overlays[HISTB_VDP_PLANE_COUNT - 1];
+	struct drm_bridge *bridge;
 	struct drm_connector *connector;
+	struct drm_property *dv_meta_prop;
+	void *dv_meta_cpu;
+	dma_addr_t dv_meta_dma;
 	struct histb_vdp_zme zme[HISTB_VDP_VIDEO_COUNT];
 	void *gp0_coefficients;
 	dma_addr_t gp0_coefficients_dma;
@@ -1127,8 +1135,11 @@ static void histb_vdp_program_split_gfx(struct histb_vdp *vdp, unsigned int id,
 static void histb_vdp_destroy_crtc_state(struct drm_simple_display_pipe *pipe,
 					  struct drm_crtc_state *state)
 {
+	struct histb_vdp_crtc_state *cs = to_histb_vdp_crtc_state(state);
+
+	drm_property_blob_put(cs->dv_metadata);
 	__drm_atomic_helper_crtc_destroy_state(state);
-	kfree(to_histb_vdp_crtc_state(state));
+	kfree(cs);
 }
 
 static void histb_vdp_reset_crtc(struct drm_simple_display_pipe *pipe)
@@ -1157,8 +1168,62 @@ histb_vdp_duplicate_crtc_state(struct drm_simple_display_pipe *pipe)
 		return NULL;
 	__drm_atomic_helper_crtc_duplicate_state(&pipe->crtc, &state->base);
 	state->mixer = old->mixer;
+	state->dv_metadata = old->dv_metadata ?
+			     drm_property_blob_get(old->dv_metadata) : NULL;
 	state->hdr = old->hdr;
+	state->dv = old->dv;
+	state->dv_hdmi_mode = old->dv_hdmi_mode;
 	return &state->base;
+}
+
+static int histb_vdp_crtc_atomic_set_property(struct drm_crtc *crtc,
+					      struct drm_crtc_state *state,
+					      struct drm_property *property,
+					      u64 val)
+{
+	struct histb_vdp *vdp = to_histb_vdp(crtc->dev);
+	struct histb_vdp_crtc_state *cs = to_histb_vdp_crtc_state(state);
+	bool replaced = false;
+
+	if (property == vdp->dv_meta_prop)
+		return drm_property_replace_blob_from_id(crtc->dev,
+							 &cs->dv_metadata, val,
+							 -1, 1, &replaced);
+
+	return -EINVAL;
+}
+
+static int histb_vdp_crtc_atomic_get_property(struct drm_crtc *crtc,
+					      const struct drm_crtc_state *state,
+					      struct drm_property *property,
+					      u64 *val)
+{
+	struct histb_vdp *vdp = to_histb_vdp(crtc->dev);
+	const struct histb_vdp_crtc_state *cs =
+		container_of(state, struct histb_vdp_crtc_state, base);
+
+	if (property == vdp->dv_meta_prop) {
+		*val = cs->dv_metadata ? cs->dv_metadata->base.id : 0;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static void histb_vdp_commit_dv_metadata(struct histb_vdp *vdp,
+					 const struct histb_vdp_crtc_state *cs)
+{
+	const u8 *meta;
+	u32 len;
+
+	if (!cs->dv || !cs->dv_metadata || !vdp->dv_meta_cpu)
+		return;
+	len = cs->dv_metadata->length;
+	meta = cs->dv_metadata->data;
+	memcpy(vdp->dv_meta_cpu, meta, len);
+	dma_wmb();
+	histb_vdp_cv200_dv_update_meta(vdp->base, vdp->dv_meta_dma, len,
+				       meta[0]);
 }
 
 static void histb_vdp_gfx_disable(struct histb_vdp *vdp, unsigned int id)
@@ -1583,7 +1648,7 @@ static int histb_mv310_program_video(struct histb_vdp *vdp,
 static int histb_vdp_program_video(struct histb_vdp *vdp, unsigned int id,
 				  struct drm_plane_state *state,
 				  const struct drm_plane_state *old_state,
-				  bool hdr, bool copy)
+				  bool hdr, bool dv, bool copy)
 {
 	struct drm_framebuffer *fb = state->fb;
 	struct histb_vdp_tile_layout tile;
@@ -1643,7 +1708,8 @@ static int histb_vdp_program_video(struct histb_vdp *vdp, unsigned int id,
 	    old_state->color_range == state->color_range)
 		return 0;
 
-	histb_vdp_v0_chain_init(vdp);
+	if (!dv)
+		histb_vdp_v0_chain_init(vdp);
 	writel(BIT(31), vdp->base + HISTB_VDP_V0_PRERD + off);
 	writel(1, vdp->base + HISTB_VDP_V0_16REGIONENL + off);
 	writel(0, vdp->base + HISTB_VDP_V0_MULTI_MODE + off);
@@ -1687,7 +1753,9 @@ static int histb_vdp_program_video(struct histb_vdp *vdp, unsigned int id,
 		       vdp->base + HISTB_VDP_V0_P0VLPOS + off);
 		writel(1, vdp->base + HISTB_VDP_V0_P0CTRL + off);
 	}
-	if (hdr)
+	if (dv)
+		histb_vdp_cv200_dv_enable(vdp->base);
+	else if (hdr)
 		histb_vdp_cv200_hdr_bt2020_csc(vdp->base);
 	else
 		histb_vdp_program_video_csc(vdp, id, state);
@@ -1972,7 +2040,7 @@ static void histb_vdp_plane_atomic_update(struct drm_plane *plane,
 		ret = histb_vdp_program_gfx(vdp, id, ps, old, &cs->mixer, copy);
 	else
 		ret = histb_vdp_program_video(vdp, id - HISTB_VDP_GFX_COUNT,
-					      ps, old, cs->hdr, copy);
+					      ps, old, cs->hdr, cs->dv, copy);
 	if (ret) {
 		cs->inputs_failed = true;
 		drm_err(&vdp->drm, "failed to program %s: %pe\n",
@@ -2267,7 +2335,7 @@ static int histb_vdp_commit_inputs(struct histb_vdp *vdp,
 			ret = histb_vdp_program_gfx(vdp, id, ps, NULL, &cs->mixer, true);
 		else
 			ret = histb_vdp_program_video(vdp, id - HISTB_VDP_GFX_COUNT,
-					      ps, NULL, cs->hdr, true);
+					      ps, NULL, cs->hdr, cs->dv, true);
 		if (ret) {
 			drm_err(&vdp->drm, "failed to program %s: %pe\n", plane->name, ERR_PTR(ret));
 			return ret;
@@ -2316,7 +2384,8 @@ static void histb_vdp_program_gp0(struct histb_vdp *vdp,
 
 static void histb_vdp_flush_inputs(struct histb_vdp *vdp,
 				   const struct histb_vdp_mixer *mixer,
-				   const struct histb_vdp_mixer *old_mixer)
+				   const struct histb_vdp_mixer *old_mixer,
+				   bool dv)
 {
 	unsigned int i;
 	u32 csc = 0;
@@ -2354,7 +2423,8 @@ static void histb_vdp_flush_inputs(struct histb_vdp *vdp,
 			csc |= BIT(i + 1);
 		writel(1, vdp->base + HISTB_VDP_V0_UPD + i * HISTB_VDP_VIDEO_OFFSET);
 	}
-	writel(csc ? csc | BIT(0) : 0, vdp->base + HISTB_VDP_VDM_YUV2RGB_CTRL);
+	writel(dv ? 0 : (csc ? csc | BIT(0) : 0),
+	       vdp->base + HISTB_VDP_VDM_YUV2RGB_CTRL);
 	writel(1, vdp->base + HISTB_VDP_VP0_UPD);
 	writel(HISTB_VDP_HDR_REGUP, vdp->base + HISTB_VDP_HDR_UPD);
 	histb_vdp_latch_gfx(vdp);
@@ -2482,6 +2552,7 @@ static void histb_vdp_program_rgb_identity_path(struct histb_vdp *vdp)
 	 * The simple DRM pipe submits RGB. Clear optional color transforms,
 	 * but keep the CV200 graphics precision conversion below active.
 	 */
+	histb_vdp_cv200_dv_disable(vdp->base);
 	writel(readl(vdp->base + HISTB_VDP_GDM_CTRL) &
 	       ~HISTB_VDP_GDM_ENABLES,
 	       vdp->base + HISTB_VDP_GDM_CTRL);
@@ -2784,7 +2855,9 @@ program_plane:
 		histb_vdp_resources_disable(vdp);
 		return;
 	}
-	histb_vdp_flush_inputs(vdp, &to_histb_vdp_crtc_state(crtc_state)->mixer, NULL);
+	histb_vdp_flush_inputs(vdp, &to_histb_vdp_crtc_state(crtc_state)->mixer,
+			       NULL, to_histb_vdp_crtc_state(crtc_state)->dv);
+	histb_vdp_commit_dv_metadata(vdp, to_histb_vdp_crtc_state(crtc_state));
 	if (vdp->soc->mv310) {
 		/* Latch G0/GP0 before the separate DHD interface-enable request. */
 		histb_vdp_dhd0_stage(vdp, HISTB_VDP_DHD0_ENABLE, 0);
@@ -3095,7 +3168,33 @@ static int histb_vdp_atomic_check(struct drm_device *drm,
 	connector = drm_atomic_get_new_connector_state(state, vdp->connector);
 	if (connector)
 		new->hdr = !!connector->hdr_output_metadata;
-	if (new->hdr != to_histb_vdp_crtc_state(crtc->state)->hdr)
+	new->dv = false;
+	new->dv_hdmi_mode = 0;
+	if (new->dv_metadata) {
+		if (vdp->soc->mv310 || new->hdr)
+			return -EINVAL;
+		if (new->dv_metadata->length == 1) {
+			/*
+			 * 1-byte sentinel enables software RGB 8-bit tunneling
+			 * over G0 (bit-exact identity VDP + HDMI DV VSIF) for
+			 * CV200 silicon with otp_hdr_ctrl != 0.
+			 */
+			u8 mode = *(const u8 *)new->dv_metadata->data;
+
+			if (mode != 1 && mode != 2)
+				return -EINVAL;
+			new->dv_hdmi_mode = mode;
+		} else if (new->dv_metadata->length >= HISTB_VDP_DV_META_MIN_LEN &&
+			   new->dv_metadata->length <= HISTB_VDP_DV_META_MAX_LEN) {
+			new->dv = true;
+			new->dv_hdmi_mode = 1;
+		} else {
+			return -EINVAL;
+		}
+	}
+	if (new->hdr != to_histb_vdp_crtc_state(crtc->state)->hdr ||
+	    new->dv != to_histb_vdp_crtc_state(crtc->state)->dv ||
+	    new->dv_hdmi_mode != to_histb_vdp_crtc_state(crtc->state)->dv_hdmi_mode)
 		cs->mode_changed = true;
 	if (cs->active && READ_ONCE(vdp->gk_video_fault))
 		cs->mode_changed = true;
@@ -3105,9 +3204,20 @@ static int histb_vdp_atomic_check(struct drm_device *drm,
 		if (ret)
 			return ret;
 	}
+#if IS_REACHABLE(CONFIG_DRM_HISI_HISTB_HDMI)
+	if (vdp->bridge && !vdp->soc->mv310)
+		histb_hdmi_set_dolby_vision(vdp->bridge, new->dv_hdmi_mode);
+#endif
 	ret = drm_atomic_helper_check(drm, state);
-	if (ret)
+	if (ret) {
+#if IS_REACHABLE(CONFIG_DRM_HISI_HISTB_HDMI)
+		if (vdp->bridge && !vdp->soc->mv310)
+			histb_hdmi_set_dolby_vision(
+				vdp->bridge,
+				to_histb_vdp_crtc_state(crtc->state)->dv_hdmi_mode);
+#endif
 		return ret;
+	}
 	new->mixer = (struct histb_vdp_mixer) { .graphics_alpha = 0xff };
 	if (!cs->active)
 		return 0;
@@ -3138,7 +3248,8 @@ static int histb_vdp_atomic_check(struct drm_device *drm,
 				alpha = ps->alpha >> 8;
 			} else {
 				new->mixer.video |= (id - HISTB_VDP_GFX_COUNT + 1) << (4 * v++);
-				if (ps->color_encoding == DRM_COLOR_YCBCR_BT2020 && !new->hdr)
+				if (ps->color_encoding == DRM_COLOR_YCBCR_BT2020 &&
+				    !new->hdr && !new->dv)
 					return -EINVAL;
 			}
 		}
@@ -3164,6 +3275,12 @@ static int histb_vdp_atomic_check(struct drm_device *drm,
 		if (g || v != 1 || !ps || !histb_vdp_ten_bit(ps->fb) ||
 		    ps->color_encoding != DRM_COLOR_YCBCR_BT2020 ||
 		    ps->color_range != DRM_COLOR_YCBCR_LIMITED_RANGE || ps->alpha != 0xffff)
+			return -EINVAL;
+	}
+	if (new->dv) {
+		ps = planes[HISTB_VDP_GFX_COUNT];
+		if (g || v != 1 || !ps || !histb_vdp_ten_bit(ps->fb) ||
+		    ps->alpha != 0xffff)
 			return -EINVAL;
 	}
 	return 0;
@@ -3351,6 +3468,11 @@ static void histb_vdp_atomic_commit_tail(struct drm_atomic_state *state)
 	unsigned long flags;
 	bool video_settled = false;
 
+#if IS_REACHABLE(CONFIG_DRM_HISI_HISTB_HDMI)
+	if (new_state && vdp->bridge && !vdp->soc->mv310)
+		histb_hdmi_set_dolby_vision(vdp->bridge,
+					    to_histb_vdp_crtc_state(new_state)->dv_hdmi_mode);
+#endif
 	drm_atomic_helper_commit_modeset_disables(drm, state);
 	/* Clocks and vblank must be ready before either plane is programmed. */
 	drm_atomic_helper_commit_modeset_enables(drm, state);
@@ -3361,10 +3483,12 @@ static void histb_vdp_atomic_commit_tail(struct drm_atomic_state *state)
 		struct histb_vdp_crtc_state *old = to_histb_vdp_crtc_state(
 			drm_atomic_get_old_crtc_state(state, crtc));
 
-		if (!cs->inputs_failed)
+		if (!cs->inputs_failed) {
 			histb_vdp_flush_inputs(vdp, &cs->mixer,
-					       old->inputs_failed ? NULL : &old->mixer);
-		else if (vdp->soc->g1_layer_offset) {
+					       old->inputs_failed ? NULL : &old->mixer,
+					       cs->dv);
+			histb_vdp_commit_dv_metadata(vdp, cs);
+		} else if (vdp->soc->g1_layer_offset) {
 			/* A failed primary shadow copy must not retain retiring overlays. */
 			histb_gk6323_flush_video(vdp);
 			dma_wmb();
@@ -3676,6 +3800,27 @@ static int histb_vdp_probe(struct platform_device *pdev)
 	vdp->crtc_helper_funcs.atomic_check = histb_vdp_crtc_atomic_check;
 	vdp->crtc_helper_funcs.atomic_enable = histb_vdp_crtc_atomic_enable;
 	drm_crtc_helper_add(&vdp->pipe.crtc, &vdp->crtc_helper_funcs);
+	if (!vdp->soc->mv310) {
+		vdp->crtc_funcs = *vdp->pipe.crtc.funcs;
+		vdp->crtc_funcs.atomic_set_property =
+			histb_vdp_crtc_atomic_set_property;
+		vdp->crtc_funcs.atomic_get_property =
+			histb_vdp_crtc_atomic_get_property;
+		vdp->pipe.crtc.funcs = &vdp->crtc_funcs;
+
+		vdp->dv_meta_cpu = dmam_alloc_coherent(dev, PAGE_SIZE,
+						       &vdp->dv_meta_dma,
+						       GFP_KERNEL);
+		if (!vdp->dv_meta_cpu)
+			return -ENOMEM;
+		vdp->dv_meta_prop = drm_property_create(drm, DRM_MODE_PROP_BLOB,
+							"DOLBY_VISION_METADATA",
+							0);
+		if (!vdp->dv_meta_prop)
+			return -ENOMEM;
+		drm_object_attach_property(&vdp->pipe.crtc.base,
+					   vdp->dv_meta_prop, 0);
+	}
 	drm_encoder_helper_add(&vdp->pipe.encoder,
 			       &histb_vdp_encoder_helper_funcs);
 	if (!vdp->soc->mv310) {
@@ -3748,6 +3893,7 @@ static int histb_vdp_probe(struct platform_device *pdev)
 				DRM_BRIDGE_ATTACH_NO_CONNECTOR);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to attach bridge\n");
+	vdp->bridge = bridge;
 
 	vdp->connector = drm_bridge_connector_init(drm, &vdp->pipe.encoder);
 	if (IS_ERR(vdp->connector))
