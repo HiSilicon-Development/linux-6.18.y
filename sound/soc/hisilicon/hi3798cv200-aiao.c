@@ -1063,10 +1063,11 @@ static int hi3798cv200_aiao_pcm_construct(struct snd_soc_component *component,
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_card *card = rtd->card->snd_card;
 	struct snd_kcontrol *kcontrol;
+	size_t prealloc = cpu_dai->id == 1 ? AIAO_BUFFER_BYTES_MAX : 64 * 1024;
 	int ret, i;
 
 	ret = snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_DEV,
-					     component->dev, 64 * 1024,
+					     component->dev, prealloc,
 					     AIAO_BUFFER_BYTES_MAX);
 	if (ret)
 		return ret;

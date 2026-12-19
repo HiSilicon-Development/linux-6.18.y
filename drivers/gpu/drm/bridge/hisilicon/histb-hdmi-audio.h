@@ -57,9 +57,15 @@ static u8 histb_audio_fs(unsigned int rate)
 
 static bool histb_audio_hbr(const struct hdmi_codec_params *params)
 {
-	return (params->iec.status[0] & IEC958_AES0_NONAUDIO) &&
-		(params->coding_type == HDMI_AUDIO_CODING_TYPE_DTS_HD ||
-		 params->coding_type == HDMI_AUDIO_CODING_TYPE_MLP);
+	if (!(params->iec.status[0] & IEC958_AES0_NONAUDIO))
+		return false;
+	if (params->coding_type == HDMI_AUDIO_CODING_TYPE_DTS_HD ||
+	    params->coding_type == HDMI_AUDIO_CODING_TYPE_MLP)
+		return true;
+	return params->coding_type == HDMI_AUDIO_CODING_TYPE_PCM &&
+		params->channels == 8 &&
+		(params->sample_rate == 192000 ||
+		 params->sample_rate == 176400);
 }
 
 /* Pure carrier validation: ALSA supplies already packed IEC61937 bursts,
@@ -79,8 +85,11 @@ static bool histb_audio_carrier_valid(const struct hdmi_codec_params *p,
 			(extended && (p->channels == 6 || p->channels == 8))) &&
 			(p->sample_width == 16 || p->sample_width == 24) &&
 			(!extended || p->coding_type == HDMI_AUDIO_CODING_TYPE_PCM);
-	if (!extended || p->sample_width != 16 ||
-	    !histb_audio_n(p->content_rate) ||
+	if (!extended || p->sample_width != 16)
+		return false;
+	if (p->coding_type == HDMI_AUDIO_CODING_TYPE_PCM)
+		return histb_audio_hbr(p) || p->channels == 2;
+	if (!histb_audio_n(p->content_rate) ||
 	    p->content_channels < 1 || p->content_channels > 8)
 		return false;
 	if (histb_audio_hbr(p))
@@ -117,12 +126,34 @@ static bool histb_audio_sink_supports(struct histb_hdmi_audio *audio,
 	struct cea_sad sad;
 	unsigned int i, rate_bit = 0;
 	bool raw = params->iec.status[0] & IEC958_AES0_NONAUDIO;
+	bool auto_raw = raw && params->coding_type == HDMI_AUDIO_CODING_TYPE_PCM;
 	unsigned int rate = raw ? params->content_rate : params->sample_rate;
 	unsigned int channels = raw ? params->content_channels : params->channels;
 	unsigned int coding = raw ? params->coding_type : HDMI_AUDIO_CODING_TYPE_PCM;
 
 	if (!histb_audio_carrier_valid(params, audio->extended))
 		return false;
+	if (auto_raw) {
+		bool hbr = histb_audio_hbr(params);
+
+		for (i = 0; i < drm_eld_sad_count(audio->eld); i++) {
+			if (drm_eld_sad_get(audio->eld, i, &sad))
+				continue;
+			if (hbr) {
+				if (sad.format == HDMI_AUDIO_CODING_TYPE_MLP ||
+				    sad.format == HDMI_AUDIO_CODING_TYPE_DTS_HD)
+					return true;
+			} else {
+				if (sad.format == HDMI_AUDIO_CODING_TYPE_AC3 ||
+				    sad.format == HDMI_AUDIO_CODING_TYPE_EAC3 ||
+				    sad.format == HDMI_AUDIO_CODING_TYPE_DTS ||
+				    sad.format == HDMI_AUDIO_CODING_TYPE_DTS_HD ||
+				    sad.format == HDMI_AUDIO_CODING_TYPE_MLP)
+					return true;
+			}
+		}
+		return false;
+	}
 	for (i = 0; i < ARRAY_SIZE(rates); i++)
 		if (rate == rates[i])
 			rate_bit = BIT(i);
@@ -195,8 +226,13 @@ static int histb_audio_hw_params(struct device *dev, void *data,
 		 (params->sample_rate == 192000 ? 0x09 : 0x8d) :
 		 histb_audio_fs(params->sample_rate));
 	params->iec.status[4] =
-		((~histb_audio_fs(params->iec.status[0] & IEC958_AES0_NONAUDIO ?
-				 params->content_rate : params->sample_rate) & 0xf) << 4) |
+		((~histb_audio_fs((params->iec.status[0] & IEC958_AES0_NONAUDIO) ?
+				  (params->coding_type == HDMI_AUDIO_CODING_TYPE_PCM ?
+				   (params->sample_rate == 192000 ? 48000 :
+				    params->sample_rate == 176400 ? 44100 :
+				    params->sample_rate) :
+				   params->content_rate) :
+				  params->sample_rate) & 0xf) << 4) |
 		(params->sample_width == 16 ? 2 : 11);
 	if (!histb_audio_sink_supports(audio, params))
 		return -EINVAL;
@@ -252,7 +288,7 @@ static int histb_audio_get_eld(struct device *dev, void *data, u8 *buf, size_t l
 }
 
 static const struct hdmi_codec_ops histb_audio_ops = {
-	.hw_params = histb_audio_hw_params,
+	.prepare = histb_audio_hw_params,
 	.audio_shutdown = histb_audio_shutdown,
 	.mute_stream = histb_audio_mute,
 	.get_eld = histb_audio_get_eld,

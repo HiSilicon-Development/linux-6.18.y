@@ -433,8 +433,6 @@ static int hdmi_codec_iec958_default_put(struct snd_kcontrol *kcontrol,
 	if (!memcmp(hcp->iec_status, ucontrol->value.iec958.status,
 		    sizeof(hcp->iec_status)))
 		return 0;
-	if (hcp->hcd.iec61937 && hcp->busy)
-		return -EBUSY;
 
 	memcpy(hcp->iec_status, ucontrol->value.iec958.status,
 	       sizeof(hcp->iec_status));
@@ -486,10 +484,11 @@ static int hdmi_codec_startup(struct snd_pcm_substream *substream,
 			      hcp->eld, sizeof(hcp->eld));
 
 		/* ELD's PCM constraints describe decoded samples, not an
-		 * IEC61937 carrier (e.g. 8 x 192 kHz for HBR).
+		 * IEC61937 carrier (e.g. 8 x 192 kHz for HBR). ALSA hook
+		 * plugins also update IEC958_AES0_NONAUDIO after open() and
+		 * before hw_params(), so defer ELD validation to hw_params().
 		 */
-		if (!(hcp->hcd.iec61937 &&
-		      (hcp->iec_status[0] & IEC958_AES0_NONAUDIO))) {
+		if (!hcp->hcd.iec61937) {
 			ret = snd_pcm_hw_constraint_eld(substream->runtime, hcp->eld);
 			if (ret)
 				goto err;
