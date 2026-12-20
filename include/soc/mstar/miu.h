@@ -7,6 +7,8 @@
 #ifdef CONFIG_MSTAR_MSO9385_SOCINFO
 void mstar_flush_miu_pipe(void);
 int mstar_miu_unprotect_range(phys_addr_t start_pa, phys_addr_t end_pa);
+void mstar_venc_pws_get(void __iomem *pws_base);
+void mstar_venc_pws_put(void __iomem *pws_base);
 #else
 static inline void mstar_flush_miu_pipe(void) {}
 static inline int mstar_miu_unprotect_range(phys_addr_t start_pa,
@@ -14,6 +16,8 @@ static inline int mstar_miu_unprotect_range(phys_addr_t start_pa,
 {
 	return 0;
 }
+static inline void mstar_venc_pws_get(void __iomem *pws_base) {}
+static inline void mstar_venc_pws_put(void __iomem *pws_base) {}
 #endif
 
 #endif /* __SOC_MSTAR_MIU_H */

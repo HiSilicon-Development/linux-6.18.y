@@ -5,9 +5,11 @@
 
 #include <linux/align.h>
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/export.h>
 #include <linux/io.h>
 #include <linux/mod_devicetable.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -42,6 +44,64 @@ static void __iomem *miu_pipe_base;
 static void __iomem *miu0_prot_base;
 static DEFINE_RAW_SPINLOCK(miu_pipe_lock);
 static DEFINE_RAW_SPINLOCK(miu0_prot_lock);
+static DEFINE_MUTEX(venc_pws_lock);
+static int venc_pws_refcnt;
+
+/*
+ * Shared MTCMOS power domain (PWS Group 1, 0x1f203c94 bits [7:4]) for MHE/MFE,
+ * following utpa2k.ko pws_en_table1 / pws_dis_table1 sequencing.
+ */
+void mstar_venc_pws_get(void __iomem *pws_base)
+{
+	u16 val;
+
+	if (!pws_base)
+		return;
+
+	mutex_lock(&venc_pws_lock);
+	if (venc_pws_refcnt++ == 0) {
+		val = readw(pws_base);
+		val |= BIT(5);
+		writew(val, pws_base);
+		udelay(10);
+		val |= BIT(7);
+		writew(val, pws_base);
+		udelay(10);
+		val |= BIT(4);
+		writew(val, pws_base);
+		udelay(10);
+	}
+	mutex_unlock(&venc_pws_lock);
+}
+EXPORT_SYMBOL_GPL(mstar_venc_pws_get);
+
+void mstar_venc_pws_put(void __iomem *pws_base)
+{
+	u16 val;
+
+	if (!pws_base)
+		return;
+
+	mutex_lock(&venc_pws_lock);
+	if (WARN_ON_ONCE(venc_pws_refcnt <= 0)) {
+		mutex_unlock(&venc_pws_lock);
+		return;
+	}
+	if (--venc_pws_refcnt == 0) {
+		val = readw(pws_base);
+		val &= ~BIT(7);
+		writew(val, pws_base);
+		udelay(10);
+		val &= ~BIT(4);
+		writew(val, pws_base);
+		udelay(10);
+		val &= ~BIT(5);
+		writew(val, pws_base);
+		udelay(10);
+	}
+	mutex_unlock(&venc_pws_lock);
+}
+EXPORT_SYMBOL_GPL(mstar_venc_pws_put);
 
 void mstar_flush_miu_pipe(void)
 {
