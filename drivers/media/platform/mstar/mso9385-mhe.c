@@ -175,8 +175,11 @@ struct mso9385_mhe_dev {
 	struct work_struct job_work;
 	struct completion irq_done;
 	struct mso9385_mhe_ctx *curr_ctx;
+	int open_cnt;
+	bool powered;
 	bool job_active;
 	bool job_done;
+	bool job_aborted;
 };
 
 struct mso9385_mhe_ctx {
@@ -570,17 +573,9 @@ static void mhe_hw_power(struct mso9385_mhe_dev *d, bool on)
 	u32 val;
 
 	if (on) {
-		/* Enable PWS Group 1 (shared with MFE, idempotent) */
-		val = readw(d->pws_base);
-		val |= BIT(5);
-		writew(val, d->pws_base);
-		udelay(10);
-		val |= BIT(7);
-		writew(val, d->pws_base);
-		udelay(10);
-		val |= BIT(4);
-		writew(val, d->pws_base);
-		udelay(10);
+		if (d->powered)
+			return;
+		mstar_venc_pws_get(d->pws_base);
 
 		/* VENC top control + MHE clock (speed 3 = 0x000c) */
 		writew(0xf0f0, d->venc_base + 0x04);
@@ -596,13 +591,20 @@ static void mhe_hw_power(struct mso9385_mhe_dev *d, bool on)
 		udelay(1);
 
 		mhe_set_d2_mode(d, true, true);
+		WRITE_ONCE(d->powered, true);
 	} else {
+		if (!d->powered)
+			return;
+		WRITE_ONCE(d->powered, false);
+		hev_w16(d, HEV_REG_IRQ_MASK, 0x0000);
+		hev_w16(d, HEV_REG_CTRL, 0x0000);
 		/* Gate MHE clock and power off MHE SRAM BIT(0) only */
 		writew(0x0001, d->clkgen_base);
 		val = readl(d->venc_base + 0x40);
 		val |= BIT(0);
 		writel(val, d->venc_base + 0x40);
 		udelay(1);
+		mstar_venc_pws_put(d->pws_base);
 	}
 }
 
@@ -671,7 +673,8 @@ static int mhe_alloc_scratch_pool(struct mso9385_mhe_ctx *ctx)
 	mhe_compute_layout(ctx->src_pix.width, ctx->src_pix.height, 0, &tmp);
 
 	ctx->pool_va = dma_alloc_coherent(d->dev, tmp.total_size,
-					  &ctx->pool_dma, GFP_KERNEL);
+					  &ctx->pool_dma,
+					  GFP_KERNEL | __GFP_NOWARN);
 	if (!ctx->pool_va)
 		return -ENOMEM;
 
@@ -954,6 +957,9 @@ static irqreturn_t mhe_irq_handler(int irq, void *priv)
 	unsigned long flags;
 	u16 stat;
 
+	if (!READ_ONCE(d->powered))
+		return IRQ_NONE;
+
 	stat = hev_r16(d, HEV_REG_IRQ_STAT);
 	if (!(stat & HEV_IRQ_FRAME_DONE))
 		return IRQ_NONE;
@@ -990,8 +996,11 @@ static void mhe_job_work_fn(struct work_struct *work)
 
 	/* Wait for shared IRQ or poll HEV_REG_IRQ_STAT BIT(0) like utpa2k.ko */
 	while (time_before(jiffies, deadline)) {
+		if (READ_ONCE(d->job_aborted))
+			break;
+
 		if (try_wait_for_completion(&d->irq_done)) {
-			done = true;
+			done = !READ_ONCE(d->job_aborted);
 			break;
 		}
 
@@ -1023,14 +1032,17 @@ static void mhe_job_work_fn(struct work_struct *work)
 		}
 		mhe_set_d2_mode(d, true, true);
 	} else {
-		dev_err(d->dev, "MHE encode timeout (stat=0x%04x, frame=%u)\n",
-			hev_r16(d, HEV_REG_IRQ_STAT), ctx->frame_idx);
+		if (!READ_ONCE(d->job_aborted))
+			dev_err(d->dev, "MHE encode timeout (stat=0x%04x, frame=%u)\n",
+				hev_r16(d, HEV_REG_IRQ_STAT), ctx->frame_idx);
 		hev_w16(d, HEV_REG_CTRL, 0x0000);
+		hev_w16(d, HEV_REG_IRQ_CLR, HEV_IRQ_FRAME_DONE);
 		mhe_set_d2_mode(d, true, true);
 	}
 
 	spin_lock_irqsave(&d->job_lock, flags);
 	d->job_active = false;
+	d->job_aborted = false;
 	d->curr_ctx = NULL;
 	spin_unlock_irqrestore(&d->job_lock, flags);
 
@@ -1157,11 +1169,15 @@ static void mhe_device_run(void *priv)
 	ctx->curr_dst_size = dst_size;
 	ctx->curr_is_idr = is_idr;
 
+	/* Clear any stale done latch before arming a new encode job. */
+	hev_w16(d, HEV_REG_IRQ_CLR, HEV_IRQ_FRAME_DONE);
+
 	spin_lock_irqsave(&d->job_lock, flags);
 	reinit_completion(&d->irq_done);
 	d->curr_ctx = ctx;
 	d->job_active = true;
 	d->job_done = false;
+	d->job_aborted = false;
 	spin_unlock_irqrestore(&d->job_lock, flags);
 
 	mhe_program_and_fire(ctx, src_miu, cur_uv_miu,
@@ -1181,8 +1197,25 @@ err_fail:
 	v4l2_m2m_job_finish(d->m2m_dev, ctx->fh.m2m_ctx);
 }
 
+static void mhe_job_abort(void *priv)
+{
+	struct mso9385_mhe_ctx *ctx = priv;
+	struct mso9385_mhe_dev *d = ctx->dev;
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->job_lock, flags);
+	if (d->curr_ctx == ctx && d->job_active) {
+		d->job_aborted = true;
+		complete(&d->irq_done);
+	}
+	spin_unlock_irqrestore(&d->job_lock, flags);
+
+	flush_work(&d->job_work);
+}
+
 static const struct v4l2_m2m_ops mhe_m2m_ops = {
 	.device_run = mhe_device_run,
+	.job_abort = mhe_job_abort,
 };
 
 /* --------------------------------------------------------------------------
@@ -1867,6 +1900,9 @@ static int mhe_open(struct file *file)
 		goto err_ctrl;
 	}
 
+	if (d->open_cnt++ == 0)
+		mhe_hw_power(d, true);
+
 	v4l2_fh_add(&ctx->fh, file);
 	mutex_unlock(&d->dev_mutex);
 	return 0;
@@ -1888,6 +1924,8 @@ static int mhe_release(struct file *file)
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	mhe_free_scratch_pool(ctx);
+	if (--d->open_cnt == 0)
+		mhe_hw_power(d, false);
 	mutex_unlock(&d->dev_mutex);
 
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
@@ -2007,6 +2045,7 @@ static int mso9385_mhe_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_m2m;
 
+	mhe_hw_power(d, false);
 	platform_set_drvdata(pdev, d);
 	dev_info(dev, "registered /dev/video%d (MHE HEVC encoder, irq %d)\n",
 		 d->vfd.num, d->irq);
@@ -2030,10 +2069,45 @@ static void mso9385_mhe_remove(struct platform_device *pdev)
 	video_unregister_device(&d->vfd);
 	v4l2_m2m_release(d->m2m_dev);
 	v4l2_device_unregister(&d->v4l2_dev);
-	hev_w16(d, HEV_REG_CTRL, 0x0000);
 	mhe_hw_power(d, false);
 	of_reserved_mem_device_release(d->dev);
 }
+
+static int mso9385_mhe_suspend(struct device *dev)
+{
+	struct mso9385_mhe_dev *d = dev_get_drvdata(dev);
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->job_lock, flags);
+	if (d->job_active) {
+		d->job_aborted = true;
+		complete(&d->irq_done);
+	}
+	spin_unlock_irqrestore(&d->job_lock, flags);
+
+	cancel_work_sync(&d->job_work);
+
+	mutex_lock(&d->dev_mutex);
+	if (d->powered)
+		mhe_hw_power(d, false);
+	mutex_unlock(&d->dev_mutex);
+	return 0;
+}
+
+static int mso9385_mhe_resume(struct device *dev)
+{
+	struct mso9385_mhe_dev *d = dev_get_drvdata(dev);
+
+	mutex_lock(&d->dev_mutex);
+	if (d->open_cnt > 0 && !d->powered)
+		mhe_hw_power(d, true);
+	mutex_unlock(&d->dev_mutex);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mso9385_mhe_pm_ops,
+				mso9385_mhe_suspend,
+				mso9385_mhe_resume);
 
 static const struct of_device_id mso9385_mhe_dt_ids[] = {
 	{ .compatible = "mstar,mso9385-mhe" },
@@ -2047,6 +2121,7 @@ static struct platform_driver mso9385_mhe_driver = {
 	.driver = {
 		.name = MHE_NAME,
 		.of_match_table = mso9385_mhe_dt_ids,
+		.pm = pm_sleep_ptr(&mso9385_mhe_pm_ops),
 	},
 };
 module_platform_driver(mso9385_mhe_driver);
