@@ -37,6 +37,8 @@
 
 #define EFUSE_REF_MASK		0x3ff
 #define EFUSE_REF_DEFAULT	400
+#define EFUSE_REF_MIN		100
+#define EFUSE_REF_MAX		900
 
 #define MSO9385_TEMP_SAMPLES	4
 #define MSO9385_TEMP_BASE_MC	31000
@@ -64,40 +66,46 @@ static void mso9385_sar_ensure_powered(struct mso9385_thermal *mt)
 			writew(readw(mt->pm_sleep + PM_SLEEP_TSEN_CTRL1) | BIT(8),
 			       mt->pm_sleep + PM_SLEEP_TSEN_CTRL1);
 		}
+		usleep_range(200, 300);
 	}
 }
 
 static int mso9385_thermal_sample_once(struct mso9385_thermal *mt)
 {
-	int retry;
-	u16 val;
+	u16 saved_ctrl0, val;
+	int retry, ret = -EIO;
 
 	mso9385_sar_ensure_powered(mt);
+	saved_ctrl0 = readw(mt->sar + SAR_CTRL0);
 
 	for (retry = 0; retry < 2; retry++) {
 		writew(SAR_TRIG_TEMP, mt->sar + SAR_CTRL0);
-		writew(readw(mt->sar + SAR_CTRL0) | SAR_TRIG_START,
-		       mt->sar + SAR_CTRL0);
+		writew(SAR_TRIG_TEMP | SAR_TRIG_START, mt->sar + SAR_CTRL0);
 		usleep_range(500, 1000);
 		val = readw(mt->sar + SAR_CH7_DATA) & EFUSE_REF_MASK;
-		if (val)
-			return val;
+		if (val && val < EFUSE_REF_MASK) {
+			ret = val;
+			break;
+		}
 	}
 
-	return -EIO;
+	writew(saved_ctrl0, mt->sar + SAR_CTRL0);
+	return ret;
 }
 
 static int mso9385_vsense_read_mv(struct mso9385_thermal *mt, long *mv)
 {
-	u16 saved_sel;
-	int i, sum = 0;
+	u16 saved_ctrl0, saved_sel, val;
+	int i, valid = 0, sum = 0;
 
 	mutex_lock(&mt->lock);
 	mso9385_sar_ensure_powered(mt);
+	saved_ctrl0 = readw(mt->sar + SAR_CTRL0);
 	saved_sel = readw(mt->sar + SAR_CTRL_CH0_SEL);
 
 	writew(SAR_TRIG_VSENSE, mt->sar + SAR_CTRL0);
 	writew(SAR_CH0_SEL_VSENSE, mt->sar + SAR_CTRL_CH0_SEL);
+	usleep_range(200, 300);
 
 	/* Discard first conversion while the SAR CH0 VSense mux settles */
 	writew(SAR_TRIG_VSENSE | SAR_TRIG_START, mt->sar + SAR_CTRL0);
@@ -107,16 +115,21 @@ static int mso9385_vsense_read_mv(struct mso9385_thermal *mt, long *mv)
 	for (i = 0; i < MSO9385_TEMP_SAMPLES; i++) {
 		writew(SAR_TRIG_VSENSE | SAR_TRIG_START, mt->sar + SAR_CTRL0);
 		usleep_range(1000, 1500);
-		sum += readw(mt->sar + SAR_CH0_DATA) & EFUSE_REF_MASK;
+		val = readw(mt->sar + SAR_CH0_DATA) & EFUSE_REF_MASK;
+		if (val && val < EFUSE_REF_MASK) {
+			sum += val;
+			valid++;
+		}
 	}
 
 	writew(saved_sel, mt->sar + SAR_CTRL_CH0_SEL);
+	writew(saved_ctrl0, mt->sar + SAR_CTRL0);
 	mutex_unlock(&mt->lock);
 
-	if (!sum)
+	if (!valid)
 		return -EIO;
 
-	*mv = ((((long)(sum / MSO9385_TEMP_SAMPLES) * 3300L) + 512L) >> 10) + 6L;
+	*mv = ((((long)(sum / valid) * 3300L) + 512L) >> 10) + 6L;
 	return 0;
 }
 
@@ -233,8 +246,12 @@ static int mso9385_thermal_probe(struct platform_device *pdev)
 			return -ENOMEM;
 		mt->efuse_ref = readw(mt->efuse) & EFUSE_REF_MASK;
 	}
-	if (!mt->efuse_ref)
+	if (mt->efuse_ref < EFUSE_REF_MIN || mt->efuse_ref > EFUSE_REF_MAX) {
+		if (mt->efuse_ref)
+			dev_warn(dev, "eFuse temp ref %u out of range, using %u\n",
+				 mt->efuse_ref, EFUSE_REF_DEFAULT);
 		mt->efuse_ref = EFUSE_REF_DEFAULT;
+	}
 
 	tz = devm_thermal_of_zone_register(dev, 0, mt, &mso9385_thermal_ops);
 	if (IS_ERR(tz))
@@ -253,8 +270,13 @@ static int mso9385_thermal_probe(struct platform_device *pdev)
 				 PTR_ERR(hwmon_dev));
 	}
 
-	if (mso9385_thermal_get_temp(tz, &temp) == 0) {
-		mso9385_vsense_read_mv(mt, &vcpu_mv);
+	ret = mso9385_thermal_get_temp(tz, &temp);
+	if (ret) {
+		dev_warn(dev, "initial temperature read failed (%d)\n", ret);
+	} else {
+		ret = mso9385_vsense_read_mv(mt, &vcpu_mv);
+		if (ret)
+			dev_warn(dev, "initial VSense read failed (%d)\n", ret);
 		dev_info(dev, "MStar MSO9385 thermal sensor ready (efuse=%u, temp=%d.%02d C, vcpu=%ld mV)\n",
 			 mt->efuse_ref, temp / 1000, abs(temp % 1000) / 10, vcpu_mv);
 	}
