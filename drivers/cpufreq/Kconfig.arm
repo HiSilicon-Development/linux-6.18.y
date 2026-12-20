@@ -294,7 +294,9 @@ config ARM_PXA2xx_CPUFREQ
 config ARM_MSO9385_CPUFREQ
 	tristate "MStar MSO9385 CPUFreq driver"
 	depends on ARCH_MSTAR || COMPILE_TEST
-	depends on OF
+	depends on OF && HAS_IOMEM
+	select NVMEM
+	select NVMEM_MSTAR_MSO9385_EFUSE
 	help
 	  This adds CPUFreq and AVS/DVFS support for MStar MSO9385 (C2P)
 	  SoCs using the ARMPLL glitch-free LPF ramp.

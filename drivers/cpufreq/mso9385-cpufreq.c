@@ -3,9 +3,9 @@
  * MStar MSO9385 (C2P) CPUFreq & AVS/DVFS Driver
  *
  * Reads the MBoot/OTP AVS mailbox (0x1f200a00..0x1f200a10, magic 0x3697)
- * and eFuse SIDD/OSC words (0x1f0040a0) to select the exact per-bin OPP
- * table (including boost frequency) and drives the ARMPLL glitch-free LPF
- * ramp (0x1f221400, DDS = 0xD8000000 / freq_mhz).
+ * to select the per-bin OPP table (including boost frequency) and drives
+ * the ARMPLL glitch-free LPF ramp (0x1f221400, DDS = 0xD8000000 / freq_mhz).
+ * SIDD/OSC calibration data is read from the PM eFuse NVMEM provider.
  *
  * Exposes CPUFREQ_IS_COOLING_DEV so the mainline thermal framework can
  * throttle CPU frequency automatically under thermal load.
@@ -16,10 +16,12 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 
 /* ARMPLL register offsets relative to 0x1f221400 (RIU bank 0x110a) */
+#define REG_ARMPLL_POST_DIV	0x54	/* BIT(1) enables /2 post-divider */
 #define REG_ARMPLL_DDS_L	0x140
 #define REG_ARMPLL_DDS_H	0x144
 #define REG_ARMPLL_LPF_TGT_L	0x148
@@ -39,17 +41,11 @@
 #define MSO9385_DVFS_MAGIC	0x3697U
 #define MSO9385_ARMPLL_NUM	0xd8000000U	/* 3623878656 MHz*DDS */
 
-/* eFuse SIDD/OSC offsets relative to 0x1f0040a0 */
-#define REG_EFUSE_CTRL		0x00
-#define REG_EFUSE_DATA0		0x10
-#define REG_EFUSE_DATA1		0x14
-
 struct mso9385_cpufreq {
 	struct device *dev;
 	void __iomem *armpll;
 	void __iomem *clk_sel;
 	void __iomem *mbox;
-	void __iomem *efuse;
 	struct cpufreq_frequency_table *freq_table;
 	struct mutex lock;
 	u8 avs_bin;
@@ -76,6 +72,8 @@ static struct cpufreq_frequency_table mso9385_bin0_table[] = {
 };
 
 static struct cpufreq_frequency_table mso9385_bin1_table[] = {
+	{ .frequency =  500000 },
+	{ .frequency =  600000 },
 	{ .frequency =  700000 },
 	{ .frequency =  900000 },
 	{ .frequency = 1000000 },
@@ -96,28 +94,69 @@ static unsigned int mso9385_cpufreq_get(unsigned int cpu)
 {
 	struct mso9385_cpufreq *cf = mso9385_cf;
 	u32 dds, mhz;
+	bool div2;
 
 	if (!cf)
 		return 0;
 
+	div2 = !!(readw(cf->armpll + REG_ARMPLL_POST_DIV) & BIT(1));
 	dds = readw(cf->armpll + REG_ARMPLL_DDS_L) |
 	      ((u32)readw(cf->armpll + REG_ARMPLL_DDS_H) << 16);
 	if (!dds)
 		return 700000;
 
 	mhz = DIV_ROUND_CLOSEST(MSO9385_ARMPLL_NUM, dds);
+	if (div2)
+		mhz = DIV_ROUND_CLOSEST(mhz, 2);
 	return mhz * 1000U;
+}
+
+static void mso9385_cpufreq_set_div2(struct mso9385_cpufreq *cf, bool div2)
+{
+	unsigned long flags;
+	u16 pdiv;
+
+	local_irq_save(flags);
+	if (cf->clk_sel) {
+		writew(0x0000, cf->clk_sel);
+		wmb();
+	}
+	pdiv = readw(cf->armpll + REG_ARMPLL_POST_DIV);
+	if (div2)
+		pdiv |= BIT(1);
+	else
+		pdiv &= ~BIT(1);
+	writew(pdiv, cf->armpll + REG_ARMPLL_POST_DIV);
+	wmb();
+	if (cf->clk_sel) {
+		writew(0x0001, cf->clk_sel);
+		wmb();
+	}
+	local_irq_restore(flags);
 }
 
 static int mso9385_cpufreq_set_mhz(struct mso9385_cpufreq *cf, u32 freq_mhz)
 {
-	u32 dds = MSO9385_ARMPLL_NUM / freq_mhz;
+	bool want_div2 = freq_mhz < 700;
+	bool cur_div2;
+	u32 pll_mhz, dds, cur_dds;
 	u16 reg;
+
+	if (!freq_mhz)
+		return -EINVAL;
+
+	/* Below 700 MHz, run ARMPLL at 2x and enable POST_DIV BIT(1) (/2). */
+	pll_mhz = want_div2 ? (freq_mhz * 2) : freq_mhz;
+	dds = DIV_ROUND_CLOSEST(MSO9385_ARMPLL_NUM, pll_mhz);
 
 	mutex_lock(&cf->lock);
 
-	/* Ensure ARMPLL is selected as CPU clock source */
-	if (cf->clk_sel)
+	cur_div2 = !!(readw(cf->armpll + REG_ARMPLL_POST_DIV) & BIT(1));
+	/* Engage /2 before ramping up PLL to avoid any frequency overshoot. */
+	if (want_div2 && !cur_div2)
+		mso9385_cpufreq_set_div2(cf, true);
+	else if (cf->clk_sel)
+		/* Ensure ARMPLL is selected as CPU clock source */
 		writew(0x0001, cf->clk_sel);
 
 	/* Program glitch-free ARMPLL LPF ramp (matches MHalDvfsCpuClockAdjustment) */
@@ -130,12 +169,25 @@ static int mso9385_cpufreq_set_mhz(struct mso9385_cpufreq *cf, u32 freq_mhz)
 	writew(reg | BIT(12), cf->armpll + REG_ARMPLL_LPF_CFG);
 
 	writew(0x0000, cf->armpll + REG_ARMPLL_LPF_TRIG);
+	wmb();
 	writew(0x0001, cf->armpll + REG_ARMPLL_LPF_TRIG);
 	usleep_range(200, 400);
 
 	writew(0x0000, cf->armpll + REG_ARMPLL_LPF_TRIG);
 	writew(dds & 0xffff, cf->armpll + REG_ARMPLL_DDS_L);
 	writew(dds >> 16, cf->armpll + REG_ARMPLL_DDS_H);
+	cur_dds = readw(cf->armpll + REG_ARMPLL_DDS_L) |
+		  ((u32)readw(cf->armpll + REG_ARMPLL_DDS_H) << 16);
+	if (cur_dds != dds) {
+		mutex_unlock(&cf->lock);
+		dev_err(cf->dev, "ARMPLL DDS verify failed (want %#x, got %#x)\n",
+			dds, cur_dds);
+		return -EIO;
+	}
+
+	/* Disengage /2 only after PLL is already at the target /1 rate. */
+	if (!want_div2 && cur_div2)
+		mso9385_cpufreq_set_div2(cf, false);
 
 	/* Mirror current frequency into MStar DVFS mailbox */
 	if (cf->mbox) {
@@ -183,8 +235,6 @@ static struct cpufreq_driver mso9385_cpufreq_driver = {
 
 static void mso9385_read_avs(struct mso9385_cpufreq *cf)
 {
-	int i;
-
 	cf->avs_bin = 1;	/* safe merged-rail default (700..1200 MHz) */
 	cf->power_type = 2;
 
@@ -195,23 +245,11 @@ static void mso9385_read_avs(struct mso9385_cpufreq *cf)
 		if (magic == MSO9385_DVFS_MAGIC) {
 			cf->avs_bin = (cfg >> 2) & 0x3;
 			cf->power_type = (cfg >> 8) & 0x3;
+		} else {
+			dev_warn(cf->dev,
+				 "DVFS mailbox magic mismatch (got %#06x), using safe defaults\n",
+				 magic);
 		}
-	}
-
-	if (cf->efuse) {
-		u16 d0, d1;
-
-		writew(0x01ac, cf->efuse + REG_EFUSE_CTRL);
-		writew(0x21ac, cf->efuse + REG_EFUSE_CTRL);
-		for (i = 0; i < 100; i++) {
-			if (!(readw(cf->efuse + REG_EFUSE_CTRL) & BIT(13)))
-				break;
-			udelay(10);
-		}
-		d0 = readw(cf->efuse + REG_EFUSE_DATA0);
-		d1 = readw(cf->efuse + REG_EFUSE_DATA1);
-		cf->sidd = d0 & 0x3ff;
-		cf->osc = ((((u32)d1 << 16) | d0) >> 10) & 0x3ff;
 	}
 
 	/*
@@ -263,11 +301,18 @@ static int mso9385_cpufreq_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
-	res = platform_get_resource(pdev, IORESOURCE_MEM, 3);
-	if (res) {
-		cf->efuse = devm_ioremap(dev, res->start, resource_size(res));
-		if (!cf->efuse)
-			return -ENOMEM;
+	if (of_property_present(dev->of_node, "nvmem-cells")) {
+		u32 avs;
+
+		ret = nvmem_cell_read_variable_le_u32(dev, "avs", &avs);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		if (ret) {
+			dev_warn(dev, "failed to read AVS calibration: %d\n", ret);
+		} else {
+			cf->sidd = avs & 0x3ff;
+			cf->osc = (avs >> 10) & 0x3ff;
+		}
 	}
 
 	mso9385_read_avs(cf);
