@@ -710,21 +710,17 @@ static int avl6381_usb_init(struct dvb_usb_device *d)
 	ret |= avl6381_usb_wr_reg_mask(d, 0xf41f, 0x04, 0x04);
 
 	/* mpeg full speed */
-	ret |= avl6381_usb_wr_reg_mask(d, 0xda10, 0x00, 0x00);
+	ret |= avl6381_usb_wr_reg_mask(d, 0xda10, 0x00, 0x01);
 
-	/* dvb-t mode: enable */
-	ret |= avl6381_usb_wr_reg_mask(d, 0xf41a, 0x05, 0x05);
+	/* dvb-t mode: enable (preserve dvbt_path = 0) */
+	ret |= avl6381_usb_wr_reg_mask(d, 0xf41a, 0x01, 0x05);
 
 	ret |= avl6381_usb_wr_reg_mask(d, 0xda1d, 0x01, 0x01);
 
-	/* enable ep4 */
-	ret |= avl6381_usb_wr_reg_mask(d, 0xdd11, 0x0f, 0x0f);
-
-	/* disable nak of ep4 */
-	ret |= avl6381_usb_wr_reg_mask(d, 0xdd13, 0x1b, 0x1b);
-
-	/* enable ep4 */
-	ret |= avl6381_usb_wr_reg_mask(d, 0xdd11, 0x2f, 0x2f);
+	/* disable ep4, clear ep4_tx_nak, re-enable ep4 (bit 5 = 0x20) */
+	ret |= avl6381_usb_wr_reg_mask(d, 0xdd11, 0x00, 0x20);
+	ret |= avl6381_usb_wr_reg_mask(d, 0xdd13, 0x00, 0x20);
+	ret |= avl6381_usb_wr_reg_mask(d, 0xdd11, 0x20, 0x20);
 
 	buf[0] = (frame_size & 0xff);
 	buf[1] = ((frame_size >> 8) & 0xff);
@@ -800,7 +796,7 @@ static int avl6381_usb_frontend_attach(struct dvb_usb_adapter *adap)
 	adap->fe[0] = dvb_attach(avl6381_attach, &state->avl6381_cfg,
 				 &d->i2c_adap);
 	if (!adap->fe[0]) {
-		dev_err(&d->udev->dev, "no AVL6381 demod found\n");
+		dev_info(&d->udev->dev, "no AVL6381 demod found, releasing device\n");
 		return -ENODEV;
 	}
 
@@ -865,10 +861,24 @@ static const struct usb_device_id avl6381_usb_id_table[] = {
 };
 MODULE_DEVICE_TABLE(usb, avl6381_usb_id_table);
 
+static bool claim_ite_pid = true;
+module_param(claim_ite_pid, bool, 0644);
+MODULE_PARM_DESC(claim_ite_pid,
+		 "Claim generic ITE 048d:9306 PID; set 0 to reserve it for other drivers (e.g. it930x-rqd8008)");
+
+static int avl6381_usb_probe(struct usb_interface *intf,
+			     const struct usb_device_id *id)
+{
+	if (!claim_ite_pid && id->idVendor == 0x048d && id->idProduct == 0x9306)
+		return -ENODEV;
+
+	return dvb_usbv2_probe(intf, id);
+}
+
 static struct usb_driver avl6381_usb_driver = {
 	.name = KBUILD_MODNAME,
 	.id_table = avl6381_usb_id_table,
-	.probe = dvb_usbv2_probe,
+	.probe = avl6381_usb_probe,
 	.disconnect = dvb_usbv2_disconnect,
 	.suspend = dvb_usbv2_suspend,
 	.resume = dvb_usbv2_resume,

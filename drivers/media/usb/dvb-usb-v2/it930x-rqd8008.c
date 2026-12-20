@@ -774,15 +774,15 @@ static int rqd8008_init_ts_bridge(struct rqd8008_dev *dev)
 	/* DVB-T interrupt & mode enable, MPEG full speed */
 	ret |= it9303_wr_reg_mask(dev, 0xf41f, 0x04, 0x04);
 	ret |= it9303_wr_reg_mask(dev, 0xda10, 0x00, 0x01);
-	ret |= it9303_wr_reg_mask(dev, 0xf41a, 0x05, 0x05);
+	ret |= it9303_wr_reg_mask(dev, 0xf41a, 0x01, 0x05);
 
 	/* Hold MP2IF in reset while configuring EP4 */
 	ret |= it9303_wr_reg_mask(dev, 0xda1d, 0x01, 0x01);
 
-	/* Enable EP4 bulk-in, disable NAK */
-	ret |= it9303_wr_reg_mask(dev, 0xdd11, 0x0f, 0x0f);
-	ret |= it9303_wr_reg_mask(dev, 0xdd13, 0x1b, 0x1b);
-	ret |= it9303_wr_reg_mask(dev, 0xdd11, 0x2f, 0x2f);
+	/* Enable EP4 bulk-in, disable NAK (bit 5 = 0x20) */
+	ret |= it9303_wr_reg_mask(dev, 0xdd11, 0x00, 0x20);
+	ret |= it9303_wr_reg_mask(dev, 0xdd13, 0x00, 0x20);
+	ret |= it9303_wr_reg_mask(dev, 0xdd11, 0x20, 0x20);
 
 	buf[0] = frame_size & 0xff;
 	buf[1] = (frame_size >> 8) & 0xff;
@@ -793,12 +793,12 @@ static int rqd8008_init_ts_bridge(struct rqd8008_dev *dev)
 	ret |= it9303_wr_reg_mask(dev, 0xda06, 0x00, 0x01);
 	ret |= it9303_wr_reg_mask(dev, 0xda1d, 0x00, 0x01);
 
-	/* Reverse: no; power config */
+	/* Reverse: no; pad drive strength */
 	ret |= it9303_wr_reg(dev, 0xd920, 0x00);
 	ret |= it9303_wr_reg(dev, 0xd833, 0x01);
-	ret |= it9303_wr_reg(dev, 0xd830, 0x00);
+	ret |= it9303_wr_reg(dev, 0xd830, 0x01);
 	ret |= it9303_wr_reg(dev, 0xd831, 0x01);
-	ret |= it9303_wr_reg(dev, 0xd832, 0x00);
+	ret |= it9303_wr_reg(dev, 0xd832, 0x01);
 	ret |= it9303_wr_reg(dev, 0x4976, 0x01);
 
 	msleep(20);
@@ -1087,11 +1087,13 @@ static int rqd8008_register_adapter(struct rqd8008_adapter *adap)
 		struct avl6261_config avl_cfg = {
 			.i2c_addr = adap->demod_addr,
 			.xtal_idx = 1, /* 27 MHz */
-			.ts_clk_pol = 1,
+			.ts_clk_pol = 0, /* falling edge per RQD8008 */
 			.agc_pol = 1,
+			.agc_pwm_min = 0x41f0, /* 2450 mV for RT710/RT720 */
+			.use_gpio_lnb = true,  /* Pin3=LNB_PWR, Pin4=13V/18V */
 		};
 		struct rt710_config rt_cfg = {
-			.xtal = 16000,
+			.xtal = 27000,
 			.loop_through = false,
 			.clock_out = false,
 			.signal_output_mode = RT710_SIGNAL_OUTPUT_DIFFERENTIAL,

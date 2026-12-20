@@ -94,6 +94,8 @@
 
 /* Pinmux / GPIO registers */
 #define AVL6261_PIN_AGC0		0x120000
+#define AVL6261_PIN_LNB_POL		0x120008	/* GPIO Pin 4: 0=13V(V), 1=18V(H) */
+#define AVL6261_PIN_LNB_PWR		0x12000c	/* GPIO Pin 3: 0=OFF, 1=ON */
 #define AVL6261_PIN_AGC1		0x120010
 #define AVL6261_PIN_TUNER_I2C0		0x120014
 #define AVL6261_PIN_TUNER_I2C1		0x120018
@@ -797,7 +799,8 @@ static int avl6261_config_rf_agc_ts(struct avl6261_priv *priv)
 
 	/* AGC PWM configuration */
 	ret |= A62_WR8(priv, AVL6261_REG_AGC_POL, priv->cfg.agc_pol);
-	ret |= A62_WR16(priv, AVL6261_REG_AGC_PWM_MIN, 0x07c1);
+	ret |= A62_WR16(priv, AVL6261_REG_AGC_PWM_MIN,
+			priv->cfg.agc_pwm_min ? priv->cfg.agc_pwm_min : 0x07c1);
 	ret |= A62_WR16(priv, AVL6261_REG_AGC_PWM_MAX, 0xf83e);
 	if (!ret)
 		ret = A62_RD32(priv, AVL6261_REG_AGC_PWM_EN, &reg);
@@ -864,6 +867,17 @@ static int avl6261_apply_lnb_voltage(struct avl6261_priv *priv,
 
 	if (priv->cfg.set_voltage) {
 		ret = priv->cfg.set_voltage(priv->cfg.lnb_ctx, voltage);
+		if (ret)
+			return ret;
+	} else if (priv->cfg.use_gpio_lnb) {
+		if (voltage == SEC_VOLTAGE_OFF) {
+			ret = A62_WR32(priv, AVL6261_PIN_LNB_PWR, 0);
+		} else {
+			u32 pol = (voltage == SEC_VOLTAGE_18) ? 1 : 0;
+
+			ret = A62_WR32(priv, AVL6261_PIN_LNB_POL, pol);
+			ret |= A62_WR32(priv, AVL6261_PIN_LNB_PWR, 1);
+		}
 		if (ret)
 			return ret;
 	}

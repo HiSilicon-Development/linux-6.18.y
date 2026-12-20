@@ -20,9 +20,11 @@
 
 struct avl6261_config {
 	u8 i2c_addr;
-	u8 xtal_idx;	/* 0=16MHz, 1=27MHz (default), 2=30MHz */
-	u8 ts_clk_pol;	/* 0=falling, 1=rising (default) */
-	u8 agc_pol;	/* 0=normal, 1=inverted (default) */
+	u8 xtal_idx;		/* 0=16MHz, 1=27MHz (default), 2=30MHz */
+	u8 ts_clk_pol;		/* 0=falling, 1=rising (default) */
+	u8 agc_pol;		/* 0=normal, 1=inverted (default) */
+	u16 agc_pwm_min;	/* 0=default 0x07c1 (RDA5815); RT710/720=0x41f0 */
+	bool use_gpio_lnb;	/* internal GPIO Pin3=LNB_PWR Pin4=13V/18V */
 	int (*set_voltage)(void *ctx, enum fe_sec_voltage voltage);
 	void *lnb_ctx;
 };
