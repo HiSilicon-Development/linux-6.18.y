@@ -34,13 +34,12 @@ static int mso9385_rng_init(struct hwrng *rng)
 	return 0;
 }
 
-static u32 mso9385_rng_sample(struct mso9385_rng *priv)
+static void mso9385_rng_request(struct mso9385_rng *priv)
 {
 	u32 value = readl(priv->base);
 
 	/* HAL_CIPHER_Misc_Random requests a sample by toggling bit 31. */
 	writel(value ^ MSO9385_RNG_REQUEST, priv->base);
-	return readl(priv->base);
 }
 
 static int mso9385_rng_read(struct hwrng *rng, void *data, size_t max,
@@ -55,15 +54,16 @@ static int mso9385_rng_read(struct hwrng *rng, void *data, size_t max,
 		return 0;
 
 	/* hwrng core serializes read callbacks, including the previous sample. */
+	mso9385_rng_request(priv);
 	if (wait) {
-		ret = read_poll_timeout(mso9385_rng_sample, value,
+		ret = readl_poll_timeout(priv->base, value,
 			(value & MSO9385_RNG_READY) &&
 			(u16)value != priv->previous,
-			10, MSO9385_RNG_TIMEOUT_US, false, priv);
+			10, MSO9385_RNG_TIMEOUT_US);
 		if (ret)
 			return ret;
 	} else {
-		value = mso9385_rng_sample(priv);
+		value = readl(priv->base);
 		if (!(value & MSO9385_RNG_READY) ||
 		    (u16)value == priv->previous)
 			return 0;
