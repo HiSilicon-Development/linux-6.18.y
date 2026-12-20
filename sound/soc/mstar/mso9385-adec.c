@@ -226,6 +226,7 @@ struct mso9385_adec {
 	void __iomem *aud_clk_base;	/* 0x1f2c7800 (RIU 0x163c00..0x163eff) */
 	void *dsp_va;			/* 16 MiB MEMREMAP_WC audio_dsp_mem */
 	dma_addr_t dsp_miu;		/* MIU0 address (e.g. 0x3b158000) */
+	u32 otp_dolby;			/* RIU 0x1f222ab0 audio license fuses */
 
 	struct mutex hw_lock;		/* serializes DSP boot & mailbox */
 	bool dsp_ready;
@@ -372,7 +373,7 @@ static int adec_r2_mbox_set(struct mso9385_adec *adec, u16 cmd, u8 id,
 			mutex_unlock(&adec->hw_lock);
 			return 0;
 		}
-		udelay(20);
+		usleep_range(20, 50);
 	}
 	mutex_unlock(&adec->hw_lock);
 
@@ -988,13 +989,16 @@ static void adec_uni_poll(struct mso9385_r2_dec *dec)
 	if (!substream)
 		goto consume;
 	runtime = substream->runtime;
+	if (!runtime || !runtime->dma_area || !runtime->control ||
+	    !runtime->buffer_size || !runtime->period_size)
+		goto consume;
 	slots = adec_info(dec, SHM_DEC0_UNI_CHANNELS);
 	project_stereo = slots == ADEC_UNI_MULTICH && runtime->channels == ADEC_UNI_STEREO;
 	src_stride = slots * sizeof(__le16);
 	if ((slots != ADEC_UNI_STEREO && slots != ADEC_UNI_MULTICH) ||
 	    runtime->rate != adec_info(dec, SHM_DEC0_SAMPLE_RATE) ||
 	    (runtime->channels != slots && !project_stereo) ||
-	    bytes % src_stride || (project_stereo && off % ADEC_UNI_STEREO_BYTES)) {
+	    bytes % src_stride || (project_stereo && off % ADEC_UNI_MULTICH_BYTES)) {
 		xrun = true;
 		goto consume;
 	}
@@ -1264,12 +1268,19 @@ static int adec_compr_copy(struct snd_compr_stream *stream,
 	u8 *es = adec_es_buf(dec);
 	size_t remaining = count;
 	size_t done = 0;
-	u32 wptr;
+	u32 wptr, es_lvl, free_bytes;
 	unsigned long flags;
 	bool running;
 
 	if (!count)
 		return 0;
+
+	es_lvl = adec_es_level(dec);
+	if (es_lvl >= ADEC_ES0_SIZE - 512)
+		return 0;
+	free_bytes = ADEC_ES0_SIZE - 512 - es_lvl;
+	if (remaining > free_bytes)
+		remaining = free_bytes;
 
 	spin_lock_irqsave(&dec->es_lock, flags);
 	wptr = dec->es_wptr;
@@ -1279,8 +1290,11 @@ static int adec_compr_copy(struct snd_compr_stream *stream,
 		size_t chunk = min_t(size_t, remaining, ADEC_ES_COPY_SIZE);
 		size_t first = min_t(size_t, chunk, ADEC_ES0_SIZE - wptr);
 
-		if (copy_from_user(dec->bounce, buf + done, chunk))
-			return -EFAULT;
+		if (copy_from_user(dec->bounce, buf + done, chunk)) {
+			if (!done)
+				return -EFAULT;
+			break;
+		}
 
 		memcpy(es + wptr, dec->bounce, first);
 		if (chunk > first)
@@ -1301,8 +1315,13 @@ static int adec_compr_copy(struct snd_compr_stream *stream,
 	spin_unlock_irqrestore(&dec->es_lock, flags);
 
 	adec_es_wptr(dec, wptr);
-	if (running)
-		adec_r2_mbox_set(dec->adec, R2_MBOX_CMD_ES_WPTR, dec->id, 0, 0);
+	if (running) {
+		int ret = adec_r2_mbox_set(dec->adec, R2_MBOX_CMD_ES_WPTR,
+					   dec->id, 0, 0);
+
+		if (ret)
+			return ret;
+	}
 
 	return (int)done;
 }
@@ -1392,7 +1411,15 @@ static int adec_compr_trigger(struct snd_compr_stream *stream, int cmd)
 		/* Publish prefilled ES after switching firmware to playback. */
 		if (dec->es_wptr) {
 			adec_es_wptr(dec, dec->es_wptr);
-			adec_r2_mbox_set(dec->adec, R2_MBOX_CMD_ES_WPTR, dec->id, 0, 0);
+			ret = adec_r2_mbox_set(dec->adec, R2_MBOX_CMD_ES_WPTR,
+					       dec->id, 0, 0);
+			if (ret) {
+				spin_lock_irqsave(&dec->es_lock, flags);
+				dec->running = false;
+				spin_unlock_irqrestore(&dec->es_lock, flags);
+				adec_dec_stop_hw(dec);
+				return ret;
+			}
 		}
 		schedule_delayed_work(&dec->poll_work, msecs_to_jiffies(10));
 		return 0;
@@ -1414,13 +1441,23 @@ static int adec_compr_trigger(struct snd_compr_stream *stream, int cmd)
 		spin_unlock_irqrestore(&dec->es_lock, flags);
 
 		aud_wb(dec->adec, REG_R2_DEC_CMD(dec->id), R2_CMD_PAUSE_BIT, R2_CMD_PAUSE_BIT);
-		adec_wait_pstate(dec, 1, 100);
+		ret = adec_wait_pstate(dec, 1, 100);
+		if (ret)
+			dev_warn(dec->adec->dev,
+				 "DEC%u PAUSE wait pState=1 timed out (pState=0x%x)\n",
+				 dec->id, adec_info(dec, SHM_DEC0_PSTATE));
 		return 0;
 
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		aud_wb(dec->adec, REG_R2_DEC_CMD(dec->id), 0x7f,
 		       dec->uni ? R2_CMD_PLAY_UNI : R2_CMD_PLAY_MM2);
-		adec_wait_pstate(dec, 2, 100);
+		ret = adec_wait_pstate(dec, 2, 100);
+		if (ret) {
+			dev_warn(dec->adec->dev,
+				 "DEC%u RESUME wait pState=2 timed out (pState=0x%x)\n",
+				 dec->id, adec_info(dec, SHM_DEC0_PSTATE));
+			return ret;
+		}
 
 		spin_lock_irqsave(&dec->es_lock, flags);
 		dec->paused = false;
@@ -1997,6 +2034,10 @@ static void adec_proc_read(struct snd_info_entry *entry,
 	snd_iprintf(buf, "dsp_ready: %u (0x112eae=0x%02x magic=0x%08x)\n",
 		    adec->dsp_ready, aud_rb(adec, 0x112eae),
 		    shm_r32(adec, SHM_DEC0_VALID_MAGIC_OFF));
+	snd_iprintf(buf, "otp_dolby: 0x%08x (q0=0x%02x q2=%u)\n",
+		    adec->otp_dolby,
+		    (adec->otp_dolby >> 9) & 0x7f,
+		    (adec->otp_dolby >> 22) & 1);
 	snd_iprintf(buf, "dec0_reg_codec: 0x%02x dec0_reg_cmd: 0x%02x\n",
 		    aud_rb(adec, 0x112e98), aud_rb(adec, 0x112e99));
 	snd_iprintf(buf, "pState: %u codec_type: 0x%02x sample_rate: %u bit_rate: %u acmod: 0x%x\n",
@@ -2128,6 +2169,15 @@ static int mso9385_adec_probe(struct platform_device *pdev)
 	if (IS_ERR_OR_NULL(adec->aud_clk_base))
 		return IS_ERR(adec->aud_clk_base) ? PTR_ERR(adec->aud_clk_base) : -ENOMEM;
 
+	{
+		void __iomem *otp = ioremap(0x1f222000, 0x1000);
+
+		if (otp) {
+			adec->otp_dolby = readl(otp + 0xab0);
+			iounmap(otp);
+		}
+	}
+
 	mem_np = of_parse_phandle(np, "memory-region", 0);
 	if (!mem_np) {
 		dev_err(dev, "missing audio_dsp_mem memory-region\n");
@@ -2196,8 +2246,8 @@ static int mso9385_adec_probe(struct platform_device *pdev)
 	if (dev->of_node)
 		adec_dt_probed = true;
 
-	dev_info(dev, "registered ALSA card %d (DEC0/DEC1, pool PA %pa MIU 0x%08x)\n",
-		 card->number, &rmem->base, (u32)adec->dsp_miu);
+	dev_info(dev, "registered ALSA card %d (DEC0/DEC1, pool PA %pa MIU 0x%08x, otp=0x%08x)\n",
+		 card->number, &rmem->base, (u32)adec->dsp_miu, adec->otp_dolby);
 	return 0;
 
 err_card:
@@ -2241,6 +2291,40 @@ static const struct platform_device_id mso9385_adec_id_table[] = {
 };
 MODULE_DEVICE_TABLE(platform, mso9385_adec_id_table);
 
+static int mso9385_adec_suspend(struct device *dev)
+{
+	struct mso9385_adec *adec = dev_get_drvdata(dev);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(adec->dec); i++) {
+		struct mso9385_r2_dec *dec = &adec->dec[i];
+		unsigned long flags;
+
+		spin_lock_irqsave(&dec->es_lock, flags);
+		dec->running = false;
+		dec->paused = false;
+		dec->draining = false;
+		dec->uni_running = false;
+		spin_unlock_irqrestore(&dec->es_lock, flags);
+
+		cancel_delayed_work_sync(&dec->poll_work);
+		if (dec->cstream)
+			adec_dec_stop_hw(dec);
+	}
+	hrtimer_cancel(&adec->cap_timer);
+	adec_cap0_stop_hw(adec);
+	return 0;
+}
+
+static int mso9385_adec_resume(struct device *dev)
+{
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mso9385_adec_pm_ops,
+				mso9385_adec_suspend,
+				mso9385_adec_resume);
+
 static struct platform_driver mso9385_adec_driver = {
 	.probe = mso9385_adec_probe,
 	.remove = mso9385_adec_remove,
@@ -2248,6 +2332,7 @@ static struct platform_driver mso9385_adec_driver = {
 	.driver = {
 		.name = ADEC_DRV_NAME,
 		.of_match_table = mso9385_adec_of_match,
+		.pm = pm_sleep_ptr(&mso9385_adec_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };
