@@ -196,6 +196,8 @@ struct mso9385_mfe_dev {
 	spinlock_t irq_lock;
 	struct timer_list watchdog;
 	struct mso9385_mfe_ctx *curr_ctx;
+	int open_cnt;
+	bool powered;
 };
 
 struct mso9385_mfe_ctx {
@@ -544,42 +546,38 @@ static u32 h264_build_slice_header_fdc(struct mso9385_mfe_ctx *ctx,
  * MFE Hardware Control (Clock, SRAM Power, Reset, OBUF, FDC, Frame Encode)
  * -------------------------------------------------------------------------- */
 
+static void mfe_hw_sw_reset(struct mso9385_mfe_dev *d);
+
 static void mfe_hw_power(struct mso9385_mfe_dev *d, bool on)
 {
 	u32 pwr;
 
 	if (on) {
+		if (d->powered)
+			return;
+		mstar_venc_pws_get(d->pws_base);
+
 		/*
-		 * Power on VENC MTCMOS power domain (PWS Group 1, CHIPTOP
-		 * 0x1f203c94 bits [7:4]) matching utpa2k.ko pws_en_table1:
-		 * BIT(5) pwr switch -> BIT(7) -> BIT(4) iso release.
+		 * CLKGEN2 0x1f201440: bit 0 = 0 (un-gate), bits [3:2] = clock
+		 * level (utpa2k MHal_MFE_PowerOff: 0x0=very_slow, 0x4=slow,
+		 * 0x8=medium, 0xc=fast).
 		 */
-		if (d->pws_base) {
-			u16 v = readw(d->pws_base);
-
-			if ((v & 0xf0) != 0xf0) {
-				writew(v | BIT(5), d->pws_base);
-				udelay(10);
-				v = readw(d->pws_base);
-				writew(v | BIT(7), d->pws_base);
-				udelay(10);
-				v = readw(d->pws_base);
-				writew(v | BIT(4), d->pws_base);
-				udelay(10);
-			}
-		}
-
-		/* CLKGEN 0x1f201440: bit 0 = 0 (un-gate), sel = 0 (fastest) */
-		writew(0x0000, d->clkgen_base);
+		writew(0x000c, d->clkgen_base);
 		/* VENC SRAM power 0x1f2e3040: clear BIT(1) to power on MFE SRAM */
 		pwr = readl(d->sram_pwr_base);
 		writel(pwr & ~BIT(1), d->sram_pwr_base);
 		udelay(5);
+		d->powered = true;
 	} else {
+		if (!d->powered)
+			return;
+		d->powered = false;
+		mfe_hw_sw_reset(d);
 		writew(0x0001, d->clkgen_base);
 		pwr = readl(d->sram_pwr_base);
 		writel(pwr | BIT(1), d->sram_pwr_base);
 		udelay(5);
+		mstar_venc_pws_put(d->pws_base);
 	}
 }
 
@@ -1201,8 +1199,21 @@ err_fail:
 	v4l2_m2m_job_finish(d->m2m_dev, ctx->fh.m2m_ctx);
 }
 
+static void mfe_job_abort(void *priv)
+{
+	struct mso9385_mfe_ctx *ctx = priv;
+	struct mso9385_mfe_dev *d = ctx->dev;
+
+	if (READ_ONCE(d->curr_ctx) == ctx) {
+		mfe_hw_sw_reset(d);
+		mfe_finish_job(d, VB2_BUF_STATE_ERROR, 0);
+	}
+	timer_delete_sync(&d->watchdog);
+}
+
 static const struct v4l2_m2m_ops mfe_m2m_ops = {
 	.device_run = mfe_device_run,
+	.job_abort = mfe_job_abort,
 };
 
 /* --------------------------------------------------------------------------
@@ -1220,6 +1231,20 @@ static int mfe_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 
 	if (*nbuffers < 2)
 		*nbuffers = 2;
+	/*
+	 * MFE encodes one frame at a time and shares the 48 MiB lower-1 GiB
+	 * venc_dma pool with its scratch/recon buffers. Cap queue depth so
+	 * large 1080p YUYV422 OUTPUT queues cannot exhaust venc_dma and spill
+	 * into global CMA above MIU0 1 GiB.
+	 */
+	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
+		unsigned int max_out = pix->plane_fmt[0].sizeimage > SZ_2M ? 4 : 8;
+
+		if (*nbuffers > max_out)
+			*nbuffers = max_out;
+	} else if (*nbuffers > 6) {
+		*nbuffers = 6;
+	}
 
 	if (*nplanes) {
 		if (*nplanes != pix->num_planes)
@@ -1332,6 +1357,7 @@ static void mfe_stop_streaming(struct vb2_queue *vq)
 		mfe_hw_sw_reset(d);
 		mfe_finish_job(d, VB2_BUF_STATE_ERROR, 0);
 	}
+	timer_delete_sync(&d->watchdog);
 
 	v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, vq);
 
@@ -1920,6 +1946,11 @@ static int mfe_open(struct file *file)
 		goto err_fh;
 	}
 
+	if (d->open_cnt++ == 0) {
+		mfe_hw_power(d, true);
+		mfe_hw_sw_reset(d);
+	}
+
 	v4l2_fh_add(&ctx->fh, file);
 	mutex_unlock(&d->dev_mutex);
 	return 0;
@@ -1941,6 +1972,8 @@ static int mfe_release(struct file *file)
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	mfe_free_scratch_bufs(ctx);
+	if (--d->open_cnt == 0)
+		mfe_hw_power(d, false);
 	mutex_unlock(&d->dev_mutex);
 
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
@@ -2056,6 +2089,7 @@ static int mso9385_mfe_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_m2m;
 
+	mfe_hw_power(d, false);
 	platform_set_drvdata(pdev, d);
 	dev_info(dev, "registered /dev/video%d (MFE H.264 encoder, irq %d)\n",
 		 d->vfd.num, d->irq);
@@ -2079,10 +2113,41 @@ static void mso9385_mfe_remove(struct platform_device *pdev)
 	video_unregister_device(&d->vfd);
 	v4l2_m2m_release(d->m2m_dev);
 	v4l2_device_unregister(&d->v4l2_dev);
-	mfe_hw_sw_reset(d);
 	mfe_hw_power(d, false);
 	of_reserved_mem_device_release(d->dev);
 }
+
+static int mso9385_mfe_suspend(struct device *dev)
+{
+	struct mso9385_mfe_dev *d = dev_get_drvdata(dev);
+
+	timer_delete_sync(&d->watchdog);
+	mutex_lock(&d->dev_mutex);
+	if (d->powered) {
+		if (READ_ONCE(d->curr_ctx)) {
+			mfe_hw_sw_reset(d);
+			mfe_finish_job(d, VB2_BUF_STATE_ERROR, 0);
+		}
+		mfe_hw_power(d, false);
+	}
+	mutex_unlock(&d->dev_mutex);
+	return 0;
+}
+
+static int mso9385_mfe_resume(struct device *dev)
+{
+	struct mso9385_mfe_dev *d = dev_get_drvdata(dev);
+
+	mutex_lock(&d->dev_mutex);
+	if (d->open_cnt > 0 && !d->powered)
+		mfe_hw_power(d, true);
+	mutex_unlock(&d->dev_mutex);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mso9385_mfe_pm_ops,
+				mso9385_mfe_suspend,
+				mso9385_mfe_resume);
 
 static const struct of_device_id mso9385_mfe_dt_ids[] = {
 	{ .compatible = "mstar,mso9385-mfe" },
@@ -2096,6 +2161,7 @@ static struct platform_driver mso9385_mfe_driver = {
 	.driver = {
 		.name = MFE_NAME,
 		.of_match_table = mso9385_mfe_dt_ids,
+		.pm = pm_sleep_ptr(&mso9385_mfe_pm_ops),
 	},
 };
 module_platform_driver(mso9385_mfe_driver);
