@@ -84,6 +84,10 @@
 #define FCIE_DDR_MODE			0x03c
 #define  BIT_DDR_MODE_CLEAR_MASK	0x0a7f
 #define  BIT_BYPASS_MODE_EN		0xe400
+#define  BIT_8BIT_SDR_MACRO_EN		0x0080
+#define  BIT_8BIT_DDR_MACRO_EN		0x0180
+#define  BIT_32BIT_HS200_MACRO_EN	0x1000
+#define  BIT_32BIT_HS400_MACRO_EN	0x1100
 
 #define FCIE_RD_SBIT_TIMER		0x05c
 #define FCIE_WR_SBIT_TIMER		0x060
@@ -96,25 +100,71 @@
 #define MSTAR_MIU0_BUS_BASE		0x20000000ULL
 #define MSTAR_MIU1_BUS_BASE		0xc0000000ULL
 
-#define MSTAR_FCIE_MAX_BLK_COUNT	128
-#define MSTAR_FCIE_BOUNCE_SIZE		(MSTAR_FCIE_MAX_BLK_COUNT * 512)
+#define MSTAR_FCIE_BOUNCE_SIZE		(64 * 1024)
+#define MSTAR_FCIE_ADMA_MAX_SEGS	32
+#define MSTAR_FCIE_ADMA_MAX_BLKS	8191
 #define MSTAR_FCIE_TIMEOUT_MS		2000
+
+enum mstar_fcie_pad_mode {
+	FCIE_PAD_BYPASS = 1,
+	FCIE_PAD_8BIT_SDR = 2,
+	FCIE_PAD_8BIT_DDR = 3,
+	FCIE_PAD_32BIT_HS200 = 5,
+};
+
+struct mstar_fcie_adma_desc {
+	u8 flags;	/* BIT(0)=END, BITS[2:1]=MIU_SEL */
+	u8 rsvd;
+	__le16 job_cnt;
+	__le32 miu_addr;
+	__le32 dma_len;
+	__le32 rsvd2;
+} __packed;
+
+struct mstar_fcie_pll_entry {
+	u32 freq_khz;
+	u16 syn_lo;
+	u16 syn_hi;
+	u8 post_div;
+	bool low_20m;
+};
+
+static const struct mstar_fcie_pll_entry fcie_pll_table[] = {
+	{  20000, 0x3333, 0x002b, 7, true  },
+	{  40000, 0x3333, 0x002b, 4, false },
+	{  48000, 0x0000, 0x0048, 2, false },
+	{  52000, 0x7627, 0x0042, 2, false },
+	{  80000, 0x3333, 0x002b, 2, false },
+	{ 100000, 0x1eb8, 0x0045, 1, false },
+	{ 120000, 0x9999, 0x0039, 1, false },
+	{ 140000, 0x5f15, 0x0031, 1, false },
+	{ 160000, 0x3333, 0x002b, 1, false },
+	{ 200000, 0x03d8, 0x0024, 1, false },
+};
 
 struct mstar_fcie_host {
 	struct mmc_host *mmc;
 	struct device *dev;
 	void __iomem *base;
 	void __iomem *clkgen;
+	void __iomem *clkgen_syn;
 	void __iomem *emmc_pll;
 	void __iomem *chiptop;
 	int irq;
 
 	struct completion done;
+	spinlock_t lock;
 	u16 mie_event;
 	u16 sd_mode;
+	enum mstar_fcie_pad_mode pad_mode;
+	unsigned char bus_width;
+	bool tuning;
 
 	void *bounce_buf;
 	dma_addr_t bounce_dma;
+
+	struct mstar_fcie_adma_desc *adma_desc;
+	dma_addr_t adma_dma;
 };
 
 static inline u16 fcie_read(struct mstar_fcie_host *host, u32 reg)
@@ -136,9 +186,45 @@ static void fcie_clear_events(struct mstar_fcie_host *host)
 	fcie_write(host, FCIE_SD_STATUS, 0x007f);
 }
 
-static void fcie_pads_switch_bypass(struct mstar_fcie_host *host)
+static void fcie_platform_init(struct mstar_fcie_host *host)
 {
 	u16 val;
+
+	if (!host->emmc_pll)
+		return;
+	val = readw(host->emmc_pll + 0x068);
+	if (!(val & BIT(0))) {
+		writew(val | BIT(0), host->emmc_pll + 0x068);
+		writew(val | BIT(0) | BIT(2), host->emmc_pll + 0x068);
+		val = readw(host->emmc_pll + 0x114);
+		writew((val & ~0x0fff) | 0x000f, host->emmc_pll + 0x114);
+	}
+}
+
+static void fcie_set_skew4(struct mstar_fcie_host *host, u8 skew)
+{
+	if (!host->emmc_pll)
+		return;
+	writew(readw(host->emmc_pll + 0x00c) & 0x0fff, host->emmc_pll + 0x00c);
+	if (skew > 8) {
+		skew -= 9;
+		writew(readw(host->emmc_pll + 0x008) | BIT(14), host->emmc_pll + 0x008);
+		writew(readw(host->emmc_pll + 0x1b0) | BIT(7), host->emmc_pll + 0x1b0);
+	} else {
+		writew(readw(host->emmc_pll + 0x008) & ~BIT(14), host->emmc_pll + 0x008);
+		writew(readw(host->emmc_pll + 0x1b0) & ~BIT(7), host->emmc_pll + 0x1b0);
+	}
+	writew(readw(host->emmc_pll + 0x00c) | ((skew & 0xf) << 12),
+	       host->emmc_pll + 0x00c);
+}
+
+static void fcie_pads_switch(struct mstar_fcie_host *host,
+			     enum mstar_fcie_pad_mode mode)
+{
+	bool width8 = (host->bus_width == MMC_BUS_WIDTH_8);
+	u16 val;
+
+	host->pad_mode = mode;
 
 	/* Route eMMC pads to FCIE5 in CHIPTOP */
 	if (host->chiptop) {
@@ -150,30 +236,104 @@ static void fcie_pads_switch_bypass(struct mstar_fcie_host *host)
 		writew(val & ~0x8000, host->chiptop + 0x140);
 	}
 
-	/* Clear HS200/HS400/DDR macro modes in FCIE5 and switch to BYPASS SDR */
-	val = fcie_read(host, FCIE_DDR_MODE);
-	val = (val & BIT_DDR_MODE_CLEAR_MASK) | BIT_BYPASS_MODE_EN;
+	val = fcie_read(host, FCIE_DDR_MODE) & BIT_DDR_MODE_CLEAR_MASK;
+	switch (mode) {
+	case FCIE_PAD_8BIT_SDR:
+		val |= BIT_8BIT_SDR_MACRO_EN;
+		break;
+	case FCIE_PAD_8BIT_DDR:
+		val |= BIT_8BIT_DDR_MACRO_EN;
+		break;
+	case FCIE_PAD_32BIT_HS200:
+		val |= BIT_32BIT_HS200_MACRO_EN;
+		break;
+	default:
+		val |= BIT_BYPASS_MODE_EN;
+		break;
+	}
 	fcie_write(host, FCIE_DDR_MODE, val);
 
-	/* Clear MBoot's EMMC_PLL macro configuration and select BYPASS pads */
-	if (host->emmc_pll) {
-		writew(readw(host->emmc_pll + 0x080) & ~0x0600, host->emmc_pll + 0x080);
-		writew((readw(host->emmc_pll + 0x068) & ~0x0430) | 0x0400,
-		       host->emmc_pll + 0x068);
-		writew(readw(host->emmc_pll + 0x070) & ~0x0300, host->emmc_pll + 0x070);
-		writew(readw(host->emmc_pll + 0x18c) & ~0x0001, host->emmc_pll + 0x18c);
-		writew(readw(host->emmc_pll + 0x1a0) & ~0x0003, host->emmc_pll + 0x1a0);
-		writew(readw(host->emmc_pll + 0x1a4) & ~0x00f8, host->emmc_pll + 0x1a4);
-		writew(readw(host->emmc_pll + 0x1a8) & ~0x0003, host->emmc_pll + 0x1a8);
-		writew(0x0000, host->emmc_pll + 0x1ac);
-		writew(readw(host->emmc_pll + 0x1b4) & ~0x0001, host->emmc_pll + 0x1b4);
-		writew(readw(host->emmc_pll + 0x1c0) & ~0x0d00, host->emmc_pll + 0x1c0);
-		writew(0xffff, host->emmc_pll + 0x1c4);
-		writew(0xffff, host->emmc_pll + 0x1cc);
-		writew(readw(host->emmc_pll + 0x1fc) & ~0x010e, host->emmc_pll + 0x1fc);
-		writew((readw(host->emmc_pll + 0x1bc) & ~0x0003) | 0x0003,
-		       host->emmc_pll + 0x1bc);
+	if (!host->emmc_pll)
+		return;
+
+	/* Common EMMC_PLL clears */
+	writew(readw(host->emmc_pll + 0x080) & ~0x0600, host->emmc_pll + 0x080);
+	writew(readw(host->emmc_pll + 0x068) & ~0x0430, host->emmc_pll + 0x068);
+	writew(readw(host->emmc_pll + 0x070) & ~0x0300, host->emmc_pll + 0x070);
+	writew(readw(host->emmc_pll + 0x18c) & ~0x0001, host->emmc_pll + 0x18c);
+	writew(readw(host->emmc_pll + 0x1a0) & ~0x0003, host->emmc_pll + 0x1a0);
+	writew(readw(host->emmc_pll + 0x1a4) & ~0x00f8, host->emmc_pll + 0x1a4);
+	writew(readw(host->emmc_pll + 0x1a8) & ~0x0003, host->emmc_pll + 0x1a8);
+	writew(0x0000, host->emmc_pll + 0x1ac);
+	writew(readw(host->emmc_pll + 0x1b4) & ~0x0001, host->emmc_pll + 0x1b4);
+	writew(readw(host->emmc_pll + 0x1c0) & ~0x0d00, host->emmc_pll + 0x1c0);
+	writew(0xffff, host->emmc_pll + 0x1c4);
+	writew(0xffff, host->emmc_pll + 0x1cc);
+	writew(readw(host->emmc_pll + 0x1fc) & ~0x010e, host->emmc_pll + 0x1fc);
+
+	switch (mode) {
+	case FCIE_PAD_BYPASS:
+		writew(readw(host->emmc_pll + 0x068) | 0x0400, host->emmc_pll + 0x068);
+		break;
+	case FCIE_PAD_8BIT_SDR:
+		writew(readw(host->emmc_pll + 0x070) | 0x0200, host->emmc_pll + 0x070);
+		writew(readw(host->emmc_pll + 0x1a0) | 0x0001, host->emmc_pll + 0x1a0);
+		break;
+	case FCIE_PAD_8BIT_DDR:
+		writew(readw(host->emmc_pll + 0x070) | 0x0200, host->emmc_pll + 0x070);
+		writew(readw(host->emmc_pll + 0x1a0) | 0x0001, host->emmc_pll + 0x1a0);
+		writew(readw(host->emmc_pll + 0x1a8) | (width8 ? 2 : 1),
+		       host->emmc_pll + 0x1a8);
+		writew(width8 ? 0x0113 : 0x0213, host->emmc_pll + 0x1ac);
+		writew(readw(host->emmc_pll + 0x1b4) | 0x0001, host->emmc_pll + 0x1b4);
+		break;
+	case FCIE_PAD_32BIT_HS200:
+		writew(readw(host->emmc_pll + 0x00c) & 0xf000, host->emmc_pll + 0x00c);
+		writew(readw(host->emmc_pll + 0x068) | 0x0430, host->emmc_pll + 0x068);
+		writew(readw(host->emmc_pll + 0x070) | 0x0100, host->emmc_pll + 0x070);
+		writew(readw(host->emmc_pll + 0x080) | 0x0600, host->emmc_pll + 0x080);
+		writew(readw(host->emmc_pll + 0x1a0) | 0x0001, host->emmc_pll + 0x1a0);
+		writew((readw(host->emmc_pll + 0x1a4) & ~0x00f8) | 0x0040,
+		       host->emmc_pll + 0x1a4);
+		writew(readw(host->emmc_pll + 0x1a8) | (width8 ? 2 : 1),
+		       host->emmc_pll + 0x1a8);
+		writew(width8 ? 0x0213 : 0x0413, host->emmc_pll + 0x1ac);
+		writew(readw(host->emmc_pll + 0x1c0) | 0x0100, host->emmc_pll + 0x1c0);
+		writew(readw(host->emmc_pll + 0x1c0) | 0x0c00, host->emmc_pll + 0x1c0);
+		writew(0xf800, host->emmc_pll + 0x1c4);
+		writew(0xfd00, host->emmc_pll + 0x1cc);
+		break;
 	}
+
+	writew((readw(host->emmc_pll + 0x1bc) & ~0x0003) | 0x0003,
+	       host->emmc_pll + 0x1bc);
+}
+
+static void fcie_pll_set_freq(struct mstar_fcie_host *host, u32 target_khz)
+{
+	const struct mstar_fcie_pll_entry *e = &fcie_pll_table[0];
+	unsigned int i;
+	u16 val;
+
+	for (i = 0; i < ARRAY_SIZE(fcie_pll_table); i++) {
+		if (fcie_pll_table[i].freq_khz <= target_khz)
+			e = &fcie_pll_table[i];
+	}
+
+	writew(readw(host->emmc_pll + 0x018) | BIT(0), host->emmc_pll + 0x018);
+	writew(readw(host->emmc_pll + 0x018) & ~BIT(0), host->emmc_pll + 0x018);
+	writew(e->syn_lo, host->emmc_pll + 0x060);
+	writew(e->syn_hi, host->emmc_pll + 0x064);
+	writew(0x0006, host->emmc_pll + 0x010);
+	val = (readw(host->emmc_pll + 0x014) & ~0x7) | e->post_div;
+	writew(val, host->emmc_pll + 0x014);
+	val = readw(host->emmc_pll + 0x01c);
+	if (e->low_20m)
+		val |= BIT(10);
+	else
+		val &= ~BIT(10);
+	writew(val, host->emmc_pll + 0x01c);
+	udelay(100);
 }
 
 static int fcie_reset_ip(struct mstar_fcie_host *host)
@@ -192,8 +352,10 @@ static int fcie_reset_ip(struct mstar_fcie_host *host)
 	ret = readw_poll_timeout_atomic(host->base + FCIE_RST, val,
 					(val & BIT_RST_STS_MASK) == BIT_RST_STS_MASK,
 					1, 5000);
-	if (ret)
-		dev_warn(host->dev, "FCIE reset assert timeout (0x%04x)\n", val);
+	if (ret) {
+		dev_err(host->dev, "FCIE reset assert timeout (0x%04x)\n", val);
+		return ret;
+	}
 
 	/* De-assert active-low reset */
 	val = fcie_read(host, FCIE_RST) | BIT_FCIE_SOFT_RST_N;
@@ -210,9 +372,19 @@ static int fcie_reset_ip(struct mstar_fcie_host *host)
 	fcie_write(host, FCIE_MIE_FUNC_CTL, BIT_EMMC_EN | BIT_EMMC_ACTIVE);
 	fcie_write(host, FCIE_CMD_RSP_SIZE, (5 << CMD_SIZE_SHIFT));
 	fcie_write(host, FCIE_BLK_SIZE, 512);
-	fcie_write(host, FCIE_RD_SBIT_TIMER, 0x805c);
-	fcie_write(host, FCIE_WR_SBIT_TIMER, 0x805c);
-	fcie_pads_switch_bypass(host);
+	fcie_write(host, FCIE_RD_SBIT_TIMER,
+		   host->pad_mode == FCIE_PAD_BYPASS ? 0x805c : 0x817e);
+	fcie_write(host, FCIE_WR_SBIT_TIMER,
+		   host->pad_mode == FCIE_PAD_BYPASS ? 0x805c : 0x817e);
+	if (host->pad_mode == FCIE_PAD_BYPASS)
+		fcie_pads_switch(host, FCIE_PAD_BYPASS);
+	else
+		fcie_write(host, FCIE_DDR_MODE,
+			   (fcie_read(host, FCIE_DDR_MODE) & BIT_DDR_MODE_CLEAR_MASK) |
+			   (host->pad_mode == FCIE_PAD_32BIT_HS200 ? BIT_32BIT_HS200_MACRO_EN :
+			    host->pad_mode == FCIE_PAD_8BIT_DDR ? BIT_8BIT_DDR_MACRO_EN :
+			    BIT_8BIT_SDR_MACRO_EN));
+	fcie_write(host, FCIE_SD_MODE, host->sd_mode);
 	fcie_clear_events(host);
 
 	return 0;
@@ -226,7 +398,8 @@ static int fcie_wait_d0_high(struct mstar_fcie_host *host, unsigned int timeout_
 				  (sts & BIT_SD_CARD_D0), 10, timeout_us);
 }
 
-static u32 fcie_translate_dma_addr(struct mstar_fcie_host *host, dma_addr_t dma_addr)
+static int fcie_translate_dma_addr(struct mstar_fcie_host *host,
+				   dma_addr_t dma_addr, u32 *miu_out)
 {
 	u16 pri = fcie_read(host, FCIE_MMA_PRI_REG) & ~BIT_MIU_SEL_MASK;
 	u64 miu_addr;
@@ -234,50 +407,70 @@ static u32 fcie_translate_dma_addr(struct mstar_fcie_host *host, dma_addr_t dma_
 	if (dma_addr >= MSTAR_MIU1_BUS_BASE) {
 		pri |= BIT_MIU_SEL_MIU1;
 		miu_addr = dma_addr - MSTAR_MIU1_BUS_BASE;
-	} else {
+	} else if (dma_addr >= MSTAR_MIU0_BUS_BASE) {
 		pri |= BIT_MIU_SEL_MIU0;
 		miu_addr = dma_addr - MSTAR_MIU0_BUS_BASE;
+	} else {
+		dev_err(host->dev, "DMA address %pad below MIU0 base\n", &dma_addr);
+		return -ERANGE;
 	}
 
+	if (miu_addr > U32_MAX)
+		return -ERANGE;
+
 	fcie_write(host, FCIE_MMA_PRI_REG, pri);
-	return (u32)miu_addr;
+	*miu_out = (u32)miu_addr;
+	return 0;
 }
 
 static irqreturn_t mstar_fcie_irq(int irq, void *dev_id)
 {
 	struct mstar_fcie_host *host = dev_id;
-	u16 ev, en;
+	unsigned long flags;
+	u16 ev, en, active;
 
+	spin_lock_irqsave(&host->lock, flags);
 	ev = fcie_read(host, FCIE_MIE_EVENT);
 	en = fcie_read(host, FCIE_MIE_INT_EN);
-	if (!(ev & en))
+	active = ev & en;
+	if (!active) {
+		spin_unlock_irqrestore(&host->lock, flags);
 		return IRQ_NONE;
+	}
 
-	host->mie_event |= ev;
-	fcie_write(host, FCIE_MIE_EVENT, ev);
+	host->mie_event |= active;
+	fcie_write(host, FCIE_MIE_EVENT, active);
 	fcie_write(host, FCIE_MIE_INT_EN, 0);
+	spin_unlock_irqrestore(&host->lock, flags);
 	complete(&host->done);
 
 	return IRQ_HANDLED;
 }
 
-static int fcie_wait_event(struct mstar_fcie_host *host, u16 wait_mask)
+static int fcie_wait_event(struct mstar_fcie_host *host, u16 wait_mask,
+			   unsigned int timeout_ms)
 {
-	unsigned long left;
+	unsigned long flags, left;
 
+	timeout_ms = max(timeout_ms, MSTAR_FCIE_TIMEOUT_MS);
 	left = wait_for_completion_timeout(&host->done,
-					   msecs_to_jiffies(MSTAR_FCIE_TIMEOUT_MS));
+					   msecs_to_jiffies(timeout_ms));
 	if (!left) {
-		u16 ev = fcie_read(host, FCIE_MIE_EVENT);
+		u16 ev;
 
+		spin_lock_irqsave(&host->lock, flags);
+		ev = fcie_read(host, FCIE_MIE_EVENT);
 		fcie_write(host, FCIE_MIE_INT_EN, 0);
 		if (ev & wait_mask) {
-			host->mie_event |= ev;
-			fcie_write(host, FCIE_MIE_EVENT, ev);
+			host->mie_event |= ev & wait_mask;
+			fcie_write(host, FCIE_MIE_EVENT, ev & wait_mask);
+			spin_unlock_irqrestore(&host->lock, flags);
 			return 0;
 		}
-		dev_err(host->dev, "event timeout wait=0x%04x ev=0x%04x sts=0x%04x\n",
-			wait_mask, ev, fcie_read(host, FCIE_SD_STATUS));
+		spin_unlock_irqrestore(&host->lock, flags);
+		if (!host->tuning)
+			dev_err(host->dev, "event timeout wait=0x%04x ev=0x%04x sts=0x%04x\n",
+				wait_mask, ev, fcie_read(host, FCIE_SD_STATUS));
 		fcie_reset_ip(host);
 		return -ETIMEDOUT;
 	}
@@ -311,8 +504,10 @@ static void fcie_read_response(struct mstar_fcie_host *host, struct mmc_command 
 	}
 }
 
-static void fcie_set_clock(struct mstar_fcie_host *host, unsigned int clock)
+static void fcie_set_clock(struct mstar_fcie_host *host, unsigned int clock,
+			   enum mstar_fcie_pad_mode mode)
 {
+	bool use_pll = (mode != FCIE_PAD_BYPASS) && host->emmc_pll && host->clkgen_syn;
 	u16 reg;
 
 	/* Disable card clock while switching divider */
@@ -323,44 +518,60 @@ static void fcie_set_clock(struct mstar_fcie_host *host, unsigned int clock)
 		return;
 
 	if (host->clkgen) {
-		u16 sel;
-
-		/*
-		 * CLKGEN0 FCIE clock mux @ 0x1f201790 (bits [5:2] = mux << 2,
-		 * bit 6 = clock enable):
-		 *   0x0d (0x34) = 300 kHz, 0x00 (0x00) = 12 MHz,
-		 *   0x01 (0x04) = 20 MHz,  0x0e (0x38) = 24 MHz,
-		 *   0x02 (0x08) = 32 MHz,  0x04 (0x10) = 40 MHz,
-		 *   0x0f (0x3c) = 48 MHz.
-		 */
-		if (clock <= 400000)
-			sel = 0x0d << 2;
-		else if (clock <= 12000000)
-			sel = 0x00 << 2;
-		else if (clock <= 20000000)
-			sel = 0x01 << 2;
-		else if (clock <= 26000000)
-			sel = 0x0e << 2;
-		else if (clock <= 32000000)
-			sel = 0x02 << 2;
-		else if (clock <= 40000000)
-			sel = 0x04 << 2;
-		else
-			sel = 0x0f << 2;
-
 		reg = readw(host->clkgen);
 		reg &= ~BIT(6);
 		writew(reg, host->clkgen);
-		udelay(5);
+		(void)readw(host->clkgen);
+		udelay(7);
+		reg &= ~0x003f;
 
-		reg = (reg & ~0x003f) | sel;
+		if (use_pll) {
+			u32 pll_khz = (mode == FCIE_PAD_32BIT_HS200) ?
+				      (clock / 1000) : (clock / 1000) * 4;
+			u16 syn = readw(host->clkgen_syn);
+
+			if ((syn & 0xf) != 0x4)
+				writew((syn & ~0xf) | 0x4, host->clkgen_syn);
+			pll_khz = clamp_t(u32, pll_khz, 20000, 200000);
+			fcie_pll_set_freq(host, pll_khz);
+			host->mmc->actual_clock = (mode == FCIE_PAD_32BIT_HS200) ?
+				(pll_khz * 1000) : (pll_khz * 250);
+			reg |= 0x002c; /* EMMC_PLL_1X (0x0b << 2) */
+		} else {
+			u16 sel;
+
+			if (clock <= 400000) {
+				sel = 0x0d << 2;
+				host->mmc->actual_clock = 300000;
+			} else if (clock <= 12000000) {
+				sel = 0x00 << 2;
+				host->mmc->actual_clock = 12000000;
+			} else if (clock <= 20000000) {
+				sel = 0x01 << 2;
+				host->mmc->actual_clock = 20000000;
+			} else if (clock <= 26000000) {
+				sel = 0x0e << 2;
+				host->mmc->actual_clock = 24000000;
+			} else if (clock <= 32000000) {
+				sel = 0x02 << 2;
+				host->mmc->actual_clock = 32000000;
+			} else if (clock <= 40000000) {
+				sel = 0x04 << 2;
+				host->mmc->actual_clock = 40000000;
+			} else {
+				sel = 0x0f << 2;
+				host->mmc->actual_clock = 48000000;
+			}
+			reg |= sel;
+		}
+
 		writew(reg, host->clkgen);
 		reg |= BIT(6);
 		writew(reg, host->clkgen);
 	}
 
-	fcie_write(host, FCIE_RD_SBIT_TIMER, 0x805c);
-	fcie_write(host, FCIE_WR_SBIT_TIMER, 0x805c);
+	fcie_write(host, FCIE_RD_SBIT_TIMER, use_pll ? 0x817e : 0x805c);
+	fcie_write(host, FCIE_WR_SBIT_TIMER, use_pll ? 0x817e : 0x805c);
 	host->sd_mode |= BIT_SD_CLK_EN;
 	fcie_write(host, FCIE_SD_MODE, host->sd_mode);
 }
@@ -368,7 +579,9 @@ static void fcie_set_clock(struct mstar_fcie_host *host, unsigned int clock)
 static void mstar_fcie_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct mstar_fcie_host *host = mmc_priv(mmc);
+	enum mstar_fcie_pad_mode mode = FCIE_PAD_BYPASS;
 
+	host->bus_width = ios->bus_width;
 	host->sd_mode &= ~BIT_SD_DATA_WIDTH_MASK;
 	switch (ios->bus_width) {
 	case MMC_BUS_WIDTH_8:
@@ -382,8 +595,128 @@ static void mstar_fcie_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		break;
 	}
 
+	if (host->emmc_pll && host->clkgen_syn) {
+		switch (ios->timing) {
+		case MMC_TIMING_MMC_HS200:
+			mode = FCIE_PAD_32BIT_HS200;
+			break;
+		case MMC_TIMING_MMC_DDR52:
+			mode = FCIE_PAD_8BIT_DDR;
+			break;
+		default:
+			mode = FCIE_PAD_BYPASS;
+			break;
+		}
+	}
+
+	if (mode != host->pad_mode)
+		fcie_pads_switch(host, mode);
 	fcie_write(host, FCIE_SD_MODE, host->sd_mode);
-	fcie_set_clock(host, ios->clock);
+	fcie_set_clock(host, ios->clock, mode);
+}
+
+static int mstar_fcie_execute_tuning(struct mmc_host *mmc, u32 opcode)
+{
+	struct mstar_fcie_host *host = mmc_priv(mmc);
+	bool pass[18] = { false };
+	int best_start = -1, best_len = 0;
+	int cur_start = -1, cur_len = 0;
+	int i, chosen;
+
+	if (!host->emmc_pll || host->pad_mode != FCIE_PAD_32BIT_HS200)
+		return 0;
+
+	host->tuning = true;
+	for (i = 0; i < 18; i++) {
+		fcie_set_skew4(host, i);
+		pass[i] = (mmc_send_tuning(mmc, opcode, NULL) == 0);
+	}
+	host->tuning = false;
+
+	/* Find longest contiguous passing window across wrap-around 0..17 */
+	for (i = 0; i < 36; i++) {
+		if (pass[i % 18]) {
+			if (cur_start < 0)
+				cur_start = i;
+			cur_len++;
+			if (cur_len > 18)
+				cur_len = 18;
+			if (cur_len > best_len) {
+				best_len = cur_len;
+				best_start = cur_start;
+			}
+		} else {
+			cur_start = -1;
+			cur_len = 0;
+		}
+	}
+
+	if (best_len == 0) {
+		dev_err(host->dev, "HS200 skew4 tuning found no passing window\n");
+		return -EIO;
+	}
+
+	chosen = (best_start + best_len / 2) % 18;
+	fcie_set_skew4(host, chosen);
+	dev_info(host->dev, "HS200 tuned skew4=%d (window=%d/18)\n",
+		 chosen, best_len);
+	return 0;
+}
+
+static int fcie_setup_adma(struct mstar_fcie_host *host, struct mmc_data *data,
+			   int *sg_mapped)
+{
+	enum dma_data_direction dir = (data->flags & MMC_DATA_WRITE) ?
+				      DMA_TO_DEVICE : DMA_FROM_DEVICE;
+	struct scatterlist *sg;
+	int i, nents;
+
+	if (!host->adma_desc || data->blksz != 512 ||
+	    data->sg_len > MSTAR_FCIE_ADMA_MAX_SEGS)
+		return 0;
+
+	nents = dma_map_sg(host->dev, data->sg, data->sg_len, dir);
+	if (!nents)
+		return -ENOMEM;
+
+	for_each_sg(data->sg, sg, nents, i) {
+		dma_addr_t addr = sg_dma_address(sg);
+		unsigned int len = sg_dma_len(sg);
+		u8 miu_sel;
+		u64 miu_addr;
+
+		if ((addr & 15) || (len & 511) || len == 0 ||
+		    (len / data->blksz) > 0xffff) {
+			dma_unmap_sg(host->dev, data->sg, data->sg_len, dir);
+			return 0;
+		}
+		if (addr >= MSTAR_MIU1_BUS_BASE) {
+			miu_sel = 1;
+			miu_addr = addr - MSTAR_MIU1_BUS_BASE;
+		} else if (addr >= MSTAR_MIU0_BUS_BASE) {
+			miu_sel = 0;
+			miu_addr = addr - MSTAR_MIU0_BUS_BASE;
+		} else {
+			dma_unmap_sg(host->dev, data->sg, data->sg_len, dir);
+			return 0;
+		}
+		if (miu_addr > U32_MAX) {
+			dma_unmap_sg(host->dev, data->sg, data->sg_len, dir);
+			return 0;
+		}
+		host->adma_desc[i].flags = (miu_sel << 1) |
+					   (i == nents - 1 ? BIT(0) : 0);
+		host->adma_desc[i].rsvd = 0;
+		host->adma_desc[i].job_cnt = cpu_to_le16(len / data->blksz);
+		host->adma_desc[i].miu_addr = cpu_to_le32((u32)miu_addr);
+		host->adma_desc[i].dma_len = cpu_to_le32(len);
+		host->adma_desc[i].rsvd2 = 0;
+	}
+
+	dma_wmb();
+	mstar_flush_miu_pipe();
+	*sg_mapped = nents;
+	return 1;
 }
 
 static int fcie_exec_cmd(struct mstar_fcie_host *host, struct mmc_command *cmd,
@@ -395,13 +728,44 @@ static int fcie_exec_cmd(struct mstar_fcie_host *host, struct mmc_command *cmd,
 	u16 sts;
 	u32 total_bytes = 0;
 	u32 miu_addr = 0;
+	unsigned int timeout_ms = MSTAR_FCIE_TIMEOUT_MS;
+	unsigned int busy_us = 1000000;
+	bool use_adma = false;
+	int sg_mapped = 0;
 	int ret;
+
+	if (cmd->busy_timeout)
+		busy_us = max(busy_us, cmd->busy_timeout * 1000U);
+
+	if (data) {
+		total_bytes = data->blksz * data->blocks;
+		if (!total_bytes) {
+			data->error = -EINVAL;
+			cmd->error = -EINVAL;
+			return -EINVAL;
+		}
+		if (data->timeout_ns)
+			timeout_ms = max_t(unsigned int, timeout_ms,
+					   DIV_ROUND_UP(data->timeout_ns, NSEC_PER_MSEC));
+		ret = fcie_setup_adma(host, data, &sg_mapped);
+		if (ret < 0) {
+			data->error = ret;
+			cmd->error = ret;
+			return ret;
+		}
+		use_adma = (ret > 0);
+		if (!use_adma && total_bytes > MSTAR_FCIE_BOUNCE_SIZE) {
+			data->error = -EINVAL;
+			cmd->error = -EINVAL;
+			return -EINVAL;
+		}
+	}
 
 	if (cmd->opcode != MMC_STOP_TRANSMISSION) {
 		ret = fcie_wait_d0_high(host, 500000);
 		if (ret) {
 			cmd->error = -ETIMEDOUT;
-			return ret;
+			goto unmap;
 		}
 	}
 
@@ -425,31 +789,49 @@ static int fcie_exec_cmd(struct mstar_fcie_host *host, struct mmc_command *cmd,
 	fcie_write(host, FCIE_CMDFIFO_BASE + 8, cmd->arg & 0xff);
 
 	if (data) {
-		total_bytes = data->blksz * data->blocks;
-		if (total_bytes > MSTAR_FCIE_BOUNCE_SIZE) {
-			data->error = -EINVAL;
-			return -EINVAL;
-		}
-
-		if (data->flags & MMC_DATA_WRITE) {
-			sg_copy_to_buffer(data->sg, data->sg_len,
-					  host->bounce_buf, total_bytes);
-			dma_wmb();
-			(void)READ_ONCE(*(volatile u32 *)(host->bounce_buf +
-							  ((total_bytes - 1) & ~3U)));
-			mstar_flush_miu_pipe();
+		if (use_adma) {
+			if (!(data->flags & MMC_DATA_WRITE)) {
+				sd_ctrl |= BIT_SD_DTRX_EN | BIT_ADMA_EN | BIT_ERR_DET_ON;
+				int_mask = BIT_DMA_END | BIT_ERR_STS;
+			}
+			ret = fcie_translate_dma_addr(host, host->adma_dma, &miu_addr);
+			if (ret) {
+				data->error = ret;
+				cmd->error = ret;
+				goto unmap;
+			}
+			fcie_write(host, FCIE_JOB_BL_CNT, 1);
+			fcie_write(host, FCIE_BLK_SIZE, data->blksz);
+			fcie_write(host, FCIE_MIU_DMA_ADDR_15_0, miu_addr & 0xffff);
+			fcie_write(host, FCIE_MIU_DMA_ADDR_31_16, (miu_addr >> 16) & 0xffff);
+			fcie_write(host, FCIE_MIU_DMA_LEN_15_0, sizeof(*host->adma_desc));
+			fcie_write(host, FCIE_MIU_DMA_LEN_31_16, 0);
 		} else {
-			sd_ctrl |= BIT_SD_DTRX_EN | BIT_ERR_DET_ON;
-			int_mask = BIT_DMA_END | BIT_ERR_STS;
-		}
+			if (data->flags & MMC_DATA_WRITE) {
+				sg_copy_to_buffer(data->sg, data->sg_len,
+						  host->bounce_buf, total_bytes);
+				dma_wmb();
+				(void)READ_ONCE(*(volatile u32 *)(host->bounce_buf +
+								  ((total_bytes - 1) & ~3U)));
+				mstar_flush_miu_pipe();
+			} else {
+				sd_ctrl |= BIT_SD_DTRX_EN | BIT_ERR_DET_ON;
+				int_mask = BIT_DMA_END | BIT_ERR_STS;
+			}
 
-		miu_addr = fcie_translate_dma_addr(host, host->bounce_dma);
-		fcie_write(host, FCIE_JOB_BL_CNT, data->blocks);
-		fcie_write(host, FCIE_BLK_SIZE, data->blksz);
-		fcie_write(host, FCIE_MIU_DMA_ADDR_15_0, miu_addr & 0xffff);
-		fcie_write(host, FCIE_MIU_DMA_ADDR_31_16, (miu_addr >> 16) & 0xffff);
-		fcie_write(host, FCIE_MIU_DMA_LEN_15_0, total_bytes & 0xffff);
-		fcie_write(host, FCIE_MIU_DMA_LEN_31_16, (total_bytes >> 16) & 0xffff);
+			ret = fcie_translate_dma_addr(host, host->bounce_dma, &miu_addr);
+			if (ret) {
+				data->error = ret;
+				cmd->error = ret;
+				goto unmap;
+			}
+			fcie_write(host, FCIE_JOB_BL_CNT, data->blocks);
+			fcie_write(host, FCIE_BLK_SIZE, data->blksz);
+			fcie_write(host, FCIE_MIU_DMA_ADDR_15_0, miu_addr & 0xffff);
+			fcie_write(host, FCIE_MIU_DMA_ADDR_31_16, (miu_addr >> 16) & 0xffff);
+			fcie_write(host, FCIE_MIU_DMA_LEN_15_0, total_bytes & 0xffff);
+			fcie_write(host, FCIE_MIU_DMA_LEN_31_16, (total_bytes >> 16) & 0xffff);
+		}
 	}
 
 	reinit_completion(&host->done);
@@ -459,33 +841,34 @@ static int fcie_exec_cmd(struct mstar_fcie_host *host, struct mmc_command *cmd,
 	fcie_write(host, FCIE_SD_CTRL, sd_ctrl);
 	fcie_write(host, FCIE_SD_CTRL, sd_ctrl | BIT_JOB_START);
 
-	ret = fcie_wait_event(host, int_mask);
+	ret = fcie_wait_event(host, int_mask, timeout_ms);
 	if (ret) {
 		cmd->error = ret;
 		if (data)
 			data->error = ret;
-		return ret;
+		goto unmap;
 	}
 
 	sts = fcie_read(host, FCIE_SD_STATUS);
 	if ((cmd->flags & MMC_RSP_PRESENT) && (sts & BIT_SD_NORSP)) {
 		cmd->error = -ETIMEDOUT;
-		return cmd->error;
+		goto unmap;
 	}
 	if ((cmd->flags & MMC_RSP_CRC) && (sts & BIT_SD_CMDRSP_CERR)) {
 		cmd->error = -EILSEQ;
-		return cmd->error;
+		goto unmap;
 	}
 
 	fcie_read_response(host, cmd);
 
 	if (data && (data->flags & MMC_DATA_WRITE)) {
-		u16 wctrl = BIT_SD_DTRX_EN | BIT_SD_DAT_DIR_W | BIT_ERR_DET_ON;
+		u16 wctrl = BIT_SD_DTRX_EN | BIT_SD_DAT_DIR_W | BIT_ERR_DET_ON |
+			    (use_adma ? BIT_ADMA_EN : 0);
 
 		ret = fcie_wait_d0_high(host, 500000);
 		if (ret) {
 			data->error = -ETIMEDOUT;
-			return data->error;
+			goto unmap;
 		}
 
 		reinit_completion(&host->done);
@@ -495,10 +878,10 @@ static int fcie_exec_cmd(struct mstar_fcie_host *host, struct mmc_command *cmd,
 		fcie_write(host, FCIE_SD_CTRL, wctrl);
 		fcie_write(host, FCIE_SD_CTRL, wctrl | BIT_JOB_START);
 
-		ret = fcie_wait_event(host, BIT_DMA_END | BIT_ERR_STS);
+		ret = fcie_wait_event(host, BIT_DMA_END | BIT_ERR_STS, timeout_ms);
 		if (ret) {
 			data->error = ret;
-			return ret;
+			goto unmap;
 		}
 
 		sts = fcie_read(host, FCIE_SD_STATUS);
@@ -507,47 +890,55 @@ static int fcie_exec_cmd(struct mstar_fcie_host *host, struct mmc_command *cmd,
 	if (data) {
 		if (sts & (BIT_DAT_RD_TOUT | BIT_DAT_WR_TOUT)) {
 			data->error = -ETIMEDOUT;
-			return data->error;
+			goto unmap;
 		}
 		if (sts & (BIT_DAT_RD_CERR | BIT_DAT_WR_CERR)) {
 			data->error = -EILSEQ;
-			return data->error;
+			goto unmap;
 		}
 
 		if (data->flags & MMC_DATA_READ) {
-			sg_copy_from_buffer(data->sg, data->sg_len,
-					    host->bounce_buf, total_bytes);
+			dma_rmb();
+			if (!use_adma)
+				sg_copy_from_buffer(data->sg, data->sg_len,
+						    host->bounce_buf, total_bytes);
 		} else {
-			ret = fcie_wait_d0_high(host, 1000000);
+			ret = fcie_wait_d0_high(host, busy_us);
 			if (ret) {
 				data->error = ret;
-				return ret;
+				goto unmap;
 			}
 		}
 		data->bytes_xfered = total_bytes;
 	}
 
 	if (cmd->flags & MMC_RSP_BUSY) {
-		ret = fcie_wait_d0_high(host, 1000000);
+		ret = fcie_wait_d0_high(host, busy_us);
 		if (ret)
 			cmd->error = ret;
 	}
 
-	return cmd->error;
+unmap:
+	if (sg_mapped)
+		dma_unmap_sg(host->dev, data->sg, data->sg_len,
+			     (data->flags & MMC_DATA_WRITE) ?
+			     DMA_TO_DEVICE : DMA_FROM_DEVICE);
+	return cmd->error ?: (data ? data->error : 0);
 }
 
 static void mstar_fcie_request(struct mmc_host *mmc, struct mmc_request *mrq)
 {
 	struct mstar_fcie_host *host = mmc_priv(mmc);
+	int ret;
 
 	if (mrq->sbc) {
 		if (fcie_exec_cmd(host, mrq->sbc, NULL))
 			goto out;
 	}
 
-	fcie_exec_cmd(host, mrq->cmd, mrq->data);
+	ret = fcie_exec_cmd(host, mrq->cmd, mrq->data);
 
-	if (mrq->stop)
+	if (mrq->stop && ret != -ETIMEDOUT)
 		fcie_exec_cmd(host, mrq->stop, NULL);
 
 out:
@@ -565,6 +956,7 @@ static const struct mmc_host_ops mstar_fcie_ops = {
 	.request = mstar_fcie_request,
 	.set_ios = mstar_fcie_set_ios,
 	.card_busy = mstar_fcie_card_busy,
+	.execute_tuning = mstar_fcie_execute_tuning,
 };
 
 static int mstar_fcie_probe(struct platform_device *pdev)
@@ -581,6 +973,7 @@ static int mstar_fcie_probe(struct platform_device *pdev)
 	host = mmc_priv(mmc);
 	host->mmc = mmc;
 	host->dev = &pdev->dev;
+	spin_lock_init(&host->lock);
 	init_completion(&host->done);
 
 	host->base = devm_platform_ioremap_resource(pdev, 0);
@@ -614,6 +1007,15 @@ static int mstar_fcie_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
+	/* Optional CLKGEN0 FCIE syn clock register (0x1f2014f0) for EMMC_PLL */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 4);
+	if (res) {
+		host->clkgen_syn = devm_ioremap(&pdev->dev, res->start,
+						resource_size(res));
+		if (!host->clkgen_syn)
+			return -ENOMEM;
+	}
+
 	host->irq = platform_get_irq(pdev, 0);
 	if (host->irq < 0)
 		return host->irq;
@@ -628,6 +1030,15 @@ static int mstar_fcie_probe(struct platform_device *pdev)
 	if (!host->bounce_buf)
 		return -ENOMEM;
 
+	host->adma_desc = dmam_alloc_coherent(&pdev->dev,
+					      sizeof(*host->adma_desc) *
+					      MSTAR_FCIE_ADMA_MAX_SEGS,
+					      &host->adma_dma, GFP_KERNEL);
+	if (!host->adma_desc)
+		return -ENOMEM;
+
+	host->pad_mode = FCIE_PAD_BYPASS;
+	fcie_platform_init(host);
 	ret = fcie_reset_ip(host);
 	if (ret)
 		return ret;
@@ -639,16 +1050,20 @@ static int mstar_fcie_probe(struct platform_device *pdev)
 
 	mmc->ops = &mstar_fcie_ops;
 	mmc->f_min = 300000;
-	mmc->f_max = 48000000;
+	mmc->f_max = (host->emmc_pll && host->clkgen_syn) ? 200000000 : 48000000;
 	mmc->ocr_avail = MMC_VDD_32_33 | MMC_VDD_33_34 | MMC_VDD_165_195;
 	mmc->caps = MMC_CAP_4_BIT_DATA | MMC_CAP_8_BIT_DATA |
 		    MMC_CAP_MMC_HIGHSPEED | MMC_CAP_NONREMOVABLE;
 	mmc->caps2 = MMC_CAP2_NO_SD | MMC_CAP2_NO_SDIO;
-	mmc->max_segs = 16;
+	if (host->emmc_pll && host->clkgen_syn) {
+		mmc->caps |= MMC_CAP_1_8V_DDR;
+		mmc->caps2 |= MMC_CAP2_HS200_1_8V_SDR;
+	}
+	mmc->max_segs = MSTAR_FCIE_ADMA_MAX_SEGS;
 	mmc->max_blk_size = 512;
-	mmc->max_blk_count = MSTAR_FCIE_MAX_BLK_COUNT;
-	mmc->max_req_size = MSTAR_FCIE_BOUNCE_SIZE;
-	mmc->max_seg_size = MSTAR_FCIE_BOUNCE_SIZE;
+	mmc->max_blk_count = MSTAR_FCIE_ADMA_MAX_BLKS;
+	mmc->max_req_size = MSTAR_FCIE_ADMA_MAX_BLKS * 512;
+	mmc->max_seg_size = MSTAR_FCIE_ADMA_MAX_BLKS * 512;
 
 	ret = mmc_of_parse(mmc);
 	if (ret)
