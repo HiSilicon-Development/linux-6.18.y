@@ -31,6 +31,7 @@ struct msc313e_wdt_priv {
 	void __iomem *base;
 	struct watchdog_device wdev;
 	struct clk *clk;
+	bool clk_enabled;
 };
 
 static u32 msc313e_wdt_get_hw_timeout(struct msc313e_wdt_priv *priv)
@@ -47,8 +48,14 @@ static void msc313e_wdt_set_hw_timeout(struct msc313e_wdt_priv *priv,
 				       unsigned int timeout)
 {
 	unsigned long rate = clk_get_rate(priv->clk);
-	unsigned int max_hw_sec = priv->wdev.max_hw_heartbeat_ms / 1000;
-	u32 t = min(timeout, max_hw_sec) * rate;
+	unsigned int max_hw_sec;
+	u32 t;
+
+	if (!rate)
+		return;
+
+	max_hw_sec = U32_MAX / rate;
+	t = min(timeout, max_hw_sec) * rate;
 
 	/* Clear before to prevent premature reset during non-atomic updates. */
 	writew(1, priv->base + REG_WDT_CLR);
@@ -63,9 +70,12 @@ static int msc313e_wdt_start(struct watchdog_device *wdev)
 	struct msc313e_wdt_priv *priv = watchdog_get_drvdata(wdev);
 	int err;
 
-	err = clk_prepare_enable(priv->clk);
-	if (err)
-		return err;
+	if (!priv->clk_enabled) {
+		err = clk_prepare_enable(priv->clk);
+		if (err)
+			return err;
+		priv->clk_enabled = true;
+	}
 
 	msc313e_wdt_set_hw_timeout(priv, wdev->timeout);
 	return 0;
@@ -89,7 +99,10 @@ static int msc313e_wdt_stop(struct watchdog_device *wdev)
 	writew(0, priv->base + REG_WDT_MAX_PRD_L);
 	writew(0, priv->base + REG_WDT_MAX_PRD_H);
 	writew(0, priv->base + REG_WDT_CLR);
-	clk_disable_unprepare(priv->clk);
+	if (priv->clk_enabled) {
+		clk_disable_unprepare(priv->clk);
+		priv->clk_enabled = false;
+	}
 	return 0;
 }
 
@@ -108,14 +121,20 @@ static int msc313e_wdt_restart(struct watchdog_device *wdev,
 			       unsigned long action, void *data)
 {
 	struct msc313e_wdt_priv *priv = watchdog_get_drvdata(wdev);
+	int i;
 
-	while (1) {
+	if (!priv->clk_enabled)
+		clk_enable(priv->clk);
+
+	for (i = 0; i < 10; i++) {
+		writew(1, priv->base + REG_WDT_CLR);
 		writew(0, priv->base + REG_WDT_MAX_PRD_H);
 		writew(1, priv->base + REG_WDT_MAX_PRD_L);
+		wmb();
 		mdelay(100);
 	}
 
-	return 0;
+	return -ETIMEDOUT;
 }
 
 static const struct watchdog_info msc313e_wdt_ident = {
@@ -187,6 +206,7 @@ static int msc313e_wdt_probe(struct platform_device *pdev)
 	if (msc313e_wdt_get_hw_timeout(priv)) {
 		msc313e_wdt_set_hw_timeout(priv, priv->wdev.timeout);
 		set_bit(WDOG_HW_RUNNING, &priv->wdev.status);
+		priv->clk_enabled = true;
 		/*
 		 * Keep the clock enabled. The watchdog core will skip the next
 		 * start() and a future stop() will balance the CCF reference
@@ -199,8 +219,10 @@ static int msc313e_wdt_probe(struct platform_device *pdev)
 	ret = devm_watchdog_register_device(dev, &priv->wdev);
 
 	/* If the WDT is running and anything goes wrong, disable the clock. */
-	if (ret && test_bit(WDOG_HW_RUNNING, &priv->wdev.status))
+	if (ret && priv->clk_enabled) {
 		clk_disable_unprepare(priv->clk);
+		priv->clk_enabled = false;
+	}
 
 	return ret;
 }
