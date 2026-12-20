@@ -53,7 +53,7 @@
 #define  JULIAN_0104_VAL	0x0640008fU
 #define  JULIAN_0104_RX_INT_EN	BIT(7)
 
-#define EMAC_IER_DEFAULT	0xe435U
+#define EMAC_IER_DEFAULT	(0xe435U | EMAC_INT_TCOM | EMAC_INT_HRESP)
 
 #define EMAC_SR			0x010
 #define EMAC_TAR		0x018
@@ -102,6 +102,7 @@
 #define EMAC_NAPI_WEIGHT	64
 
 #define MSTAR_MIU0_BUS_BASE	0x20000000ULL
+#define MSTAR_MIU1_BUS_BASE	0xc0000000ULL
 
 struct mstar_emac_rx_desc {
 	__le32 addr;
@@ -174,6 +175,10 @@ static inline void riu_write8(void __iomem *bank_base, u8 off, u8 val)
 
 static inline u32 emac_dma_to_miu(dma_addr_t dma)
 {
+	if (WARN_ON_ONCE(dma < MSTAR_MIU0_BUS_BASE ||
+			 dma >= MSTAR_MIU1_BUS_BASE))
+		return 0;
+
 	return (u32)(dma - MSTAR_MIU0_BUS_BASE);
 }
 
@@ -477,15 +482,40 @@ static irqreturn_t mstar_emac_irq(int irq, void *dev_id)
 		emac_writel(priv, EMAC_CTL, ctl & ~EMAC_CTL_TE);
 		emac_writel(priv, EMAC_TCR, 0);
 		emac_writel(priv, EMAC_CTL, ctl | EMAC_CTL_TE);
+		ndev->stats.tx_fifo_errors++;
+		ndev->stats.tx_errors++;
+		if (netif_queue_stopped(ndev))
+			netif_wake_queue(ndev);
 		spin_unlock_irqrestore(&priv->lock, flags);
 	} else if (isr & EMAC_INT_RTRY) {
 		emac_writel(priv, EMAC_TSR, EMAC_TSR_COMP | EMAC_TSR_UND);
+		ndev->stats.tx_aborted_errors++;
+		ndev->stats.tx_errors++;
+		if (netif_queue_stopped(ndev))
+			netif_wake_queue(ndev);
 	}
 
-	if (isr & EMAC_INT_RBNA)
+	if (isr & EMAC_INT_TCOM) {
+		emac_writel(priv, EMAC_TSR, EMAC_TSR_COMP);
+		if (netif_queue_stopped(ndev))
+			netif_wake_queue(ndev);
+	}
+
+	if (isr & EMAC_INT_HRESP) {
+		netdev_err_once(ndev, "DMA HRESP bus error (isr=%#x)\n", isr);
+		ndev->stats.rx_errors++;
+		ndev->stats.tx_errors++;
+	}
+
+	if (isr & EMAC_INT_RBNA) {
 		emac_writel(priv, EMAC_RSR, EMAC_RSR_BNA);
-	if (isr & EMAC_INT_ROVR)
+		ndev->stats.rx_missed_errors++;
+	}
+	if (isr & EMAC_INT_ROVR) {
 		emac_writel(priv, EMAC_RSR, EMAC_RSR_OVR);
+		ndev->stats.rx_fifo_errors++;
+		ndev->stats.rx_over_errors++;
+	}
 
 	if ((j108 & BIT(15)) || (isr & (EMAC_INT_RCOM | EMAC_INT_RBNA | EMAC_INT_ROVR))) {
 		emac_writel(priv, EMAC_IDR, 0xffff);
@@ -516,6 +546,7 @@ static netdev_tx_t mstar_emac_start_xmit(struct sk_buff *skb, struct net_device 
 	spin_lock_irqsave(&priv->lock, flags);
 	tsr = emac_readl(priv, EMAC_TSR);
 	if (hweight32(tsr & EMAC_TSR_FREE_MASK) <= 4) {
+		netif_stop_queue(ndev);
 		spin_unlock_irqrestore(&priv->lock, flags);
 		return NETDEV_TX_BUSY;
 	}
@@ -602,9 +633,41 @@ static int mstar_emac_stop(struct net_device *ndev)
 	emac_writel(priv, EMAC_IDR, 0xffff);
 	emac_write_julian(priv, EMAC_JULIAN_0104_L, JULIAN_0104_VAL & ~JULIAN_0104_RX_INT_EN);
 	emac_writel(priv, EMAC_CTL, 0);
-	napi_disable(&priv->napi);
 	free_irq(priv->irq, ndev);
+	napi_disable(&priv->napi);
 
+	return 0;
+}
+
+static void mstar_emac_tx_timeout(struct net_device *ndev, unsigned int txqueue)
+{
+	struct mstar_emac_priv *priv = netdev_priv(ndev);
+	unsigned long flags;
+	u32 ctl;
+
+	netdev_warn(ndev, "TX timeout, resetting MAC TX path\n");
+	spin_lock_irqsave(&priv->lock, flags);
+	ctl = emac_readl(priv, EMAC_CTL);
+	emac_writel(priv, EMAC_CTL, ctl & ~EMAC_CTL_TE);
+	emac_writel(priv, EMAC_TCR, 0);
+	emac_writel(priv, EMAC_TSR, 0xff);
+	priv->tx_idx = 0;
+	emac_writel(priv, EMAC_CTL, ctl | EMAC_CTL_TE);
+	ndev->stats.tx_errors++;
+	netif_wake_queue(ndev);
+	spin_unlock_irqrestore(&priv->lock, flags);
+}
+
+static int mstar_emac_set_mac_address(struct net_device *ndev, void *addr)
+{
+	struct mstar_emac_priv *priv = netdev_priv(ndev);
+	int ret;
+
+	ret = eth_mac_addr(ndev, addr);
+	if (ret)
+		return ret;
+
+	mstar_emac_write_mac_addr(priv, ndev->dev_addr);
 	return 0;
 }
 
@@ -639,8 +702,9 @@ static const struct net_device_ops mstar_emac_netdev_ops = {
 	.ndo_open		= mstar_emac_open,
 	.ndo_stop		= mstar_emac_stop,
 	.ndo_start_xmit		= mstar_emac_start_xmit,
+	.ndo_tx_timeout		= mstar_emac_tx_timeout,
 	.ndo_set_rx_mode	= mstar_emac_set_rx_mode,
-	.ndo_set_mac_address	= eth_mac_addr,
+	.ndo_set_mac_address	= mstar_emac_set_mac_address,
 	.ndo_validate_addr	= eth_validate_addr,
 };
 
@@ -760,10 +824,13 @@ static int mstar_emac_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 		phy_attached_info(priv->phydev);
+	} else {
+		dev_warn(&pdev->dev, "no PHY found on MDIO bus, using fixed 100/Full\n");
 	}
 
 	ndev->netdev_ops = &mstar_emac_netdev_ops;
 	ndev->ethtool_ops = &mstar_emac_ethtool_ops;
+	ndev->watchdog_timeo = 5 * HZ;
 	netif_napi_add_weight(ndev, &priv->napi, mstar_emac_rx_poll, EMAC_NAPI_WEIGHT);
 	platform_set_drvdata(pdev, ndev);
 
