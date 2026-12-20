@@ -16,6 +16,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_domain.h>
 
 /* Offsets relative to non-PM RIU base 0x1f200000 */
@@ -60,6 +61,7 @@ struct mso9385_gpu_pm {
 	void __iomem *riu;
 	struct device *dev;
 	u32 cur_mhz;
+	bool powered;
 };
 
 static inline void riu_update16(void __iomem *base, u32 off, u16 mask, u16 val)
@@ -106,8 +108,14 @@ static int mso9385_gpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 		return 0;
 	}
 
-	old_dds = MSO9385_G3DPLL_NUMERATOR / pm->cur_mhz;
-	new_dds = MSO9385_G3DPLL_NUMERATOR / target_mhz;
+	if (!pm->powered) {
+		pm->cur_mhz = target_mhz;
+		mutex_unlock(&pm->lock);
+		return 0;
+	}
+
+	old_dds = DIV_ROUND_CLOSEST(MSO9385_G3DPLL_NUMERATOR, pm->cur_mhz);
+	new_dds = DIV_ROUND_CLOSEST(MSO9385_G3DPLL_NUMERATOR, target_mhz);
 
 	/* Smooth glitch-free G3DPLL LPF ramp (matches vendor adjust_frequency) */
 	writew(old_dds & 0xffff, r + REG_G3DPLL_LPF_LOW_L);
@@ -115,6 +123,7 @@ static int mso9385_gpu_clk_set_rate(struct clk_hw *hw, unsigned long rate,
 	writew(new_dds & 0xffff, r + REG_G3DPLL_LPF_HIGH_L);
 	writew(new_dds >> 16, r + REG_G3DPLL_LPF_HIGH_H);
 	riu_update16(r, REG_G3DPLL_LPF_TRIG, BIT(0), 0);
+	wmb();
 	riu_update16(r, REG_G3DPLL_LPF_TRIG, BIT(0), BIT(0));
 	udelay(100);
 
@@ -138,11 +147,15 @@ static int mso9385_gpu_power_on(struct generic_pm_domain *domain)
 	u16 shift, val;
 
 	mutex_lock(&pm->lock);
+	if (pm->powered) {
+		mutex_unlock(&pm->lock);
+		return 0;
+	}
 
-	/* Configure G3D PLL to initial frequency (600 MHz) */
+	/* Configure G3D PLL to initial or saved frequency */
 	if (!pm->cur_mhz)
 		pm->cur_mhz = MSO9385_GPU_MAX_MHZ;
-	dds = MSO9385_G3DPLL_NUMERATOR / pm->cur_mhz;
+	dds = DIV_ROUND_CLOSEST(MSO9385_G3DPLL_NUMERATOR, pm->cur_mhz);
 	writew(dds & 0xffff, r + REG_G3DPLL_FREQ_L);
 	writew(dds >> 16, r + REG_G3DPLL_FREQ_H);
 	riu_update16(r, REG_G3DPLL_LATCH, BIT(0), BIT(0));
@@ -190,6 +203,7 @@ static int mso9385_gpu_power_on(struct generic_pm_domain *domain)
 	riu_update16(r, REG_G3DPLL_95C, 0x00ff, 0x0008);
 	riu_update16(r, REG_G3DPLL_964, BIT(12), BIT(12));
 
+	pm->powered = true;
 	mutex_unlock(&pm->lock);
 	return 0;
 }
@@ -199,11 +213,35 @@ static int mso9385_gpu_power_off(struct generic_pm_domain *domain)
 	struct mso9385_gpu_pm *pm = container_of(domain, struct mso9385_gpu_pm, genpd);
 
 	mutex_lock(&pm->lock);
-	/* Gate G3D clock while keeping PLL state safe */
-	riu_update16(pm->riu, REG_CLKGEN0_G3D, BIT(0), BIT(0));
+	if (pm->powered) {
+		/* Gate G3D clock, mask MIU clients, and power down G3D PLL */
+		riu_update16(pm->riu, REG_CLKGEN0_G3D, BIT(0), BIT(0));
+		riu_update16(pm->riu, REG_MIU0_CLIENT_MASK, BIT(4), BIT(4));
+		riu_update16(pm->riu, REG_MIU1_CLIENT_MASK, BIT(0), BIT(0));
+		riu_update16(pm->riu, REG_G3DPLL_PWR, 0xff00, 0xff00);
+		pm->powered = false;
+	}
 	mutex_unlock(&pm->lock);
 	return 0;
 }
+
+static int mso9385_gpu_pm_suspend(struct device *dev)
+{
+	struct mso9385_gpu_pm *pm = dev_get_drvdata(dev);
+
+	return mso9385_gpu_power_off(&pm->genpd);
+}
+
+static int mso9385_gpu_pm_resume(struct device *dev)
+{
+	struct mso9385_gpu_pm *pm = dev_get_drvdata(dev);
+
+	return mso9385_gpu_power_on(&pm->genpd);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mso9385_gpu_pm_ops,
+				mso9385_gpu_pm_suspend,
+				mso9385_gpu_pm_resume);
 
 static int mso9385_gpu_pm_probe(struct platform_device *pdev)
 {
@@ -243,10 +281,8 @@ static int mso9385_gpu_pm_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = of_genpd_add_provider_simple(pdev->dev.of_node, &pm->genpd);
-	if (ret) {
-		pm_genpd_remove(&pm->genpd);
-		return ret;
-	}
+	if (ret)
+		goto err_genpd_remove;
 
 	init.name = "mso9385-g3dpll";
 	init.ops = &mso9385_gpu_clk_ops;
@@ -254,17 +290,25 @@ static int mso9385_gpu_pm_probe(struct platform_device *pdev)
 
 	ret = devm_clk_hw_register(&pdev->dev, &pm->clk_hw);
 	if (ret)
-		return ret;
+		goto err_genpd_del_provider;
 
 	ret = devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_simple_get,
 					  &pm->clk_hw);
 	if (ret)
-		return ret;
+		goto err_genpd_del_provider;
+
+	platform_set_drvdata(pdev, pm);
 
 	dev_info(&pdev->dev,
 		 "MSO9385 Mali-450 GPU power domain & G3DPLL clock ready (%u..%u MHz)\n",
 		 MSO9385_GPU_MIN_MHZ, MSO9385_GPU_MAX_MHZ);
 	return 0;
+
+err_genpd_del_provider:
+	of_genpd_del_provider(pdev->dev.of_node);
+err_genpd_remove:
+	pm_genpd_remove(&pm->genpd);
+	return ret;
 }
 
 static const struct of_device_id mso9385_gpu_pm_of_match[] = {
@@ -276,6 +320,7 @@ static struct platform_driver mso9385_gpu_pm_driver = {
 	.driver = {
 		.name = "mso9385-gpu-pm",
 		.of_match_table = mso9385_gpu_pm_of_match,
+		.pm = pm_sleep_ptr(&mso9385_gpu_pm_ops),
 	},
 	.probe = mso9385_gpu_pm_probe,
 };
