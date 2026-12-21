@@ -42,6 +42,7 @@ struct lima_submit {
 
 struct lima_compatible {
 	enum lima_gpu_id id;
+	bool skip_addr_bit16;
 };
 
 static inline struct lima_drm_priv *

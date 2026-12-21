@@ -80,6 +80,7 @@ struct lima_device {
 	struct drm_device *ddev;
 
 	enum lima_gpu_id id;
+	bool skip_addr_bit16;
 	u32 gp_version;
 	u32 pp_version;
 	int num_pp;

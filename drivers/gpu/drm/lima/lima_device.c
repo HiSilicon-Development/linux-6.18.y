@@ -218,6 +218,9 @@ static int lima_init_ip(struct lima_device *dev, int index)
 	if (offset < 0)
 		return 0;
 
+	if (dev->skip_addr_bit16 && (offset & ~0xffff))
+		offset = ((offset & ~0xffff) << 1) | (offset & 0xffff);
+
 	ip->dev = dev;
 	ip->id = index;
 	ip->iomem = dev->iomem + offset;

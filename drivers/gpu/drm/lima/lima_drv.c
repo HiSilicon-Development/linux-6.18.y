@@ -391,6 +391,7 @@ static int lima_pdev_probe(struct platform_device *pdev)
 	}
 
 	ldev->id = comp->id;
+	ldev->skip_addr_bit16 = comp->skip_addr_bit16;
 
 	platform_set_drvdata(pdev, ldev);
 
@@ -473,8 +474,14 @@ static const struct lima_compatible lima_mali450_data = {
 	.id = lima_gpu_mali450,
 };
 
+static const struct lima_compatible lima_mali450_mso9385_data = {
+	.id = lima_gpu_mali450,
+	.skip_addr_bit16 = true,
+};
+
 static const struct of_device_id dt_match[] = {
 	{ .compatible = "arm,mali-400", .data = &lima_mali400_data },
+	{ .compatible = "mstar,mso9385-mali", .data = &lima_mali450_mso9385_data },
 	{ .compatible = "arm,mali-450", .data = &lima_mali450_data },
 	{}
 };
