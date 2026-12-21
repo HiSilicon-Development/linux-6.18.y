@@ -100,6 +100,7 @@ struct gk_vdec_dma_buf {
 	dma_addr_t dma;
 	size_t size;
 	bool noncoherent;
+	bool cpu_dirty;
 };
 
 struct gk_vdec_avs_meta {
@@ -141,9 +142,12 @@ struct gk_vdec_hw_result {
 	bool timed_out;
 };
 
+struct histb_vpss;
+
 struct gk_vdec_dev {
 	struct device *dev;
 	struct regmap *crg;
+	struct histb_vpss *vpss;
 	void __iomem *core;
 	void __iomem *wrap;
 	void __iomem *mmu;

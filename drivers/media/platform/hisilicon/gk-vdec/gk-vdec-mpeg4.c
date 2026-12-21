@@ -68,6 +68,7 @@ struct gk_vdec_mpeg4 {
 	bool have_anchor;
 	bool drain;
 	bool eos;
+	bool format_announced;
 	bool capture_configured;
 	u32 cap_width;
 	u32 cap_height;
@@ -112,6 +113,7 @@ static void gk_mpeg4_reset_locked(struct gk_vdec_ctx *ctx,
 	mp->have_anchor = false;
 	mp->drain = false;
 	mp->eos = false;
+	mp->format_announced = false;
 	mp->source = NULL;
 }
 
@@ -190,15 +192,18 @@ static bool gk_mpeg4_capture_ready(struct gk_vdec_ctx *ctx,
 }
 
 static void gk_mpeg4_update_format(struct gk_vdec_ctx *ctx,
-					 struct gk_vdec_mpeg4 *mp)
+					 struct gk_vdec_mpeg4 *mp,
+					 u32 raw_width, u32 raw_height)
 {
 	struct v4l2_event event = { .type = V4L2_EVENT_SOURCE_CHANGE };
-	u32 width = ALIGN(mp->frame.vol.width, 16U);
-	u32 height = ALIGN(mp->frame.vol.height, 16U);
+	u32 width = ALIGN(raw_width, 16U);
+	u32 height = ALIGN(raw_height, 16U);
 
 	if (!width || !height ||
-	    (ctx->src_fmt.width == width && ctx->src_fmt.height == height))
+	    (mp->format_announced &&
+	     ctx->src_fmt.width == width && ctx->src_fmt.height == height))
 		return;
+	mp->format_announced = true;
 	ctx->src_fmt.width = width;
 	ctx->src_fmt.height = height;
 	ctx->dst_fmt.width = width;
@@ -773,10 +778,15 @@ void gk_vdec_mpeg4_device_run(struct gk_vdec_ctx *ctx)
 		if (ret <= 0) {
 			if (ret < 0)
 				goto source_error;
+			if (mp->parser.have_vol)
+				gk_mpeg4_update_format(ctx, mp,
+						       mp->parser.vol.width,
+						       mp->parser.vol.height);
 			gk_mpeg4_finish_source(ctx, mp, src, 0);
 			goto finish;
 		}
-		gk_mpeg4_update_format(ctx, mp);
+		gk_mpeg4_update_format(ctx, mp, mp->frame.vol.width,
+				       mp->frame.vol.height);
 		ret = 0;
 	}
 	if (!gk_mpeg4_capture_ready(ctx, mp)) {

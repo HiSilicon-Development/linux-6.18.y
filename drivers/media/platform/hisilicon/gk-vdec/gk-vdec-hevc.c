@@ -431,7 +431,9 @@ int gk_vdec_hevc_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		return -EINVAL;
 
 	ten_bit = (sps->bit_depth_luma_minus8 == 2);
-	if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010 && !ten_bit)
+	if ((ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010 ||
+	     ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10) &&
+	    !ten_bit)
 		return -EINVAL;
 
 	min_cb_log2 = sps->log2_min_luma_coding_block_size_minus3 + 3U;

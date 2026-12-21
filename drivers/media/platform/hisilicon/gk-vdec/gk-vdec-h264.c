@@ -385,7 +385,7 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	u32 qp, pic0, val, tail_bits, refs_l0 = 0, refs_l1 = 0;
 	u32 pub_cfg1, uv_order;
 	s8 dpb_to_apc[GK_VDEC_H264_DPB_SIZE];
-	bool new_frame, last_slice, new_surface;
+	bool new_frame, last_slice, new_surface, second_field = false;
 	bool pframe, bframe, field_pic, bottom_field, sps_mbaff, mbaff;
 	bool cabac, is_ref, linear_en, inner_ram;
 	unsigned int i, slice_idx;
@@ -497,9 +497,17 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		linear_en = false;
 
 	/* Second field of an interlaced pair reuses the same surface */
-	new_surface = new_frame &&
-		      !(field_pic && ctx->h264_pending_field &&
-			ctx->h264_pending_dst == dst);
+	second_field = field_pic && ctx->h264_pending_field &&
+		       ctx->h264_pending_dst == dst &&
+		       ctx->h264_pending_ts == src->vb2_buf.timestamp &&
+		       ctx->h264_pending_bottom != bottom_field;
+	if (new_frame && ctx->h264_pending_field && !second_field) {
+		ctx->h264_pending_field = false;
+		ctx->h264_pending_bottom = false;
+		ctx->h264_pending_dst = NULL;
+		ctx->h264_pending_ts = 0;
+	}
+	new_surface = new_frame && !second_field;
 
 	ret = gk_h264_sync_apc(ctx, frame, decode, dpb_to_apc);
 	if (ret) {
@@ -572,9 +580,7 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 		gk_vdec_down_put(down, 0x08,
 				 0x41000000U | (width_mbs * pic_h_mbs - 1U));
 
-		pub_cfg1 = 0x00030000U;
-		if (!field_pic || !bottom_field)
-			pub_cfg1 |= BIT(14);
+		pub_cfg1 = 0x00030000U | BIT(14);
 		if (is_ref && cur_pmv)
 			pub_cfg1 |= BIT(15);
 		if (linear_en)
@@ -920,16 +926,11 @@ int gk_vdec_h264_run(struct gk_vdec_ctx *ctx, struct vb2_v4l2_buffer *src,
 	}
 
 	/* Track pending field pair state */
-	if (field_pic) {
-		if (!ctx->h264_pending_field) {
-			ctx->h264_pending_field = true;
-			ctx->h264_pending_bottom = bottom_field;
-			ctx->h264_pending_dst = dst;
-			ctx->h264_pending_ts = src->vb2_buf.timestamp;
-		} else {
-			ctx->h264_pending_field = false;
-			ctx->h264_pending_dst = NULL;
-		}
+	if (field_pic && !second_field) {
+		ctx->h264_pending_field = true;
+		ctx->h264_pending_bottom = bottom_field;
+		ctx->h264_pending_dst = dst;
+		ctx->h264_pending_ts = src->vb2_buf.timestamp;
 	} else {
 		ctx->h264_pending_field = false;
 		ctx->h264_pending_dst = NULL;

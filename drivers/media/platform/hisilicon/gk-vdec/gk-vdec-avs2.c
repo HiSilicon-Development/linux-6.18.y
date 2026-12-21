@@ -763,7 +763,9 @@ static int gk_avs2_parse_au(struct gk_avs2_dpb *dpb, const u8 *data, u32 size,
 				au->reset_before = true;
 			valid = true;
 		} else if (code == 0xb3 || code == 0xb6) {
-			if (!valid || au->picture_present)
+			if (!valid)
+				return 0;
+			if (au->picture_present)
 				return -EINVAL;
 			ret = gk_avs2_parse_picture(&b, &au->sequence,
 						    &au->picture, code == 0xb3);
@@ -774,6 +776,8 @@ static int gk_avs2_parse_au(struct gk_avs2_dpb *dpb, const u8 *data, u32 size,
 			struct gk_avs2_slice *sl;
 			u32 x, y, lcu_w, lcu_h;
 
+			if (!valid)
+				return 0;
 			if (!au->picture_present ||
 			    au->slice_count >= GK_AVS2_SLICES)
 				return -EINVAL;
@@ -1003,7 +1007,14 @@ static void gk_avs2_complete_job(struct gk_avs2_dpb *dpb,
 	for (i = 0; i < GK_AVS2_SLOTS; i++) {
 		struct gk_avs2_frame *f = &dpb->frame[i];
 
-		if (job->remove & BIT(i))
+		/*
+		 * AVS2 RCS delta/remove are 6-bit (0..63); closed-GOP I-frames
+		 * reset DOI to 0 (bumping doi_epoch by 256), leaving older
+		 * regular reference slots unreachable.
+		 */
+		if ((job->remove & BIT(i)) ||
+		    (f->reference && !f->scene &&
+		     job->frame.doi - f->doi > 63))
 			f->reference = false;
 		if (job->frame.scene)
 			f->scene = false;
@@ -1012,6 +1023,21 @@ static void gk_avs2_complete_job(struct gk_avs2_dpb *dpb,
 	dpb->last_doi = job->au->picture.doi;
 	dpb->doi_epoch = job->frame.doi - dpb->last_doi;
 	dpb->current_doi = job->frame.doi;
+}
+
+static bool gk_avs2_has_output(const struct gk_avs2_dpb *dpb, bool drain)
+{
+	unsigned int i;
+
+	if (dpb->pending)
+		return false;
+	for (i = 0; i < GK_AVS2_SLOTS; i++) {
+		const struct gk_avs2_frame *f = &dpb->frame[i];
+
+		if (f->output && (drain || f->output_at <= dpb->current_doi))
+			return true;
+	}
+	return false;
 }
 
 static int gk_avs2_next_output(struct gk_avs2_dpb *dpb, bool drain,
@@ -1556,7 +1582,7 @@ void gk_vdec_avs2_stop_streaming(struct gk_vdec_ctx *ctx, bool output)
 		avs->eos = false;
 		avs->barrier = false;
 		avs->source_change = false;
-	} else if (!avs->source_change && !avs->au_valid) {
+	} else if (!avs->source_change) {
 		gk_avs2_dpb_clear(&avs->dpb);
 		avs->output_valid = false;
 	}
@@ -1589,8 +1615,15 @@ int gk_vdec_avs2_job_ready(struct gk_vdec_ctx *ctx)
 
 	if (!avs || v4l2_m2m_has_stopped(m2m))
 		return 0;
-	if (avs->output_valid || avs->drain)
+	if (avs->output_valid)
 		return gk_avs2_capture_ready(ctx);
+	if (avs->drain) {
+		if (avs->eos && !gk_avs2_has_output(&avs->dpb, true) &&
+		    vb2_is_streaming(v4l2_m2m_get_dst_vq(m2m)) &&
+		    v4l2_m2m_num_dst_bufs_ready(m2m))
+			return 1;
+		return gk_avs2_capture_ready(ctx);
+	}
 	if (!v4l2_m2m_num_src_bufs_ready(m2m))
 		return 0;
 	return !avs->au_valid || gk_avs2_capture_ready(ctx);
@@ -1607,13 +1640,15 @@ static void gk_avs2_update_format(struct gk_vdec_ctx *ctx)
 	ctx->src_fmt.height = seq->height;
 	ctx->avs2_ten_bit = (seq->bit_depth == 10);
 
-	ctx->dst_fmt.width = seq->width;
-	ctx->dst_fmt.height = seq->height;
-	if (ctx->avs2_ten_bit)
-		ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_P010;
-	else if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010)
-		ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_NV12;
-	gk_vdec_fill_cap_fmt(&ctx->dst_fmt, &ctx->src_fmt);
+	if (!vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx))) {
+		ctx->dst_fmt.width = seq->width;
+		ctx->dst_fmt.height = seq->height;
+		if (ctx->avs2_ten_bit)
+			ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_P010;
+		else if (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_P010)
+			ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_NV12;
+		gk_vdec_fill_cap_fmt(&ctx->dst_fmt, &ctx->src_fmt);
+	}
 
 	event.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION;
 	avs->capture_configured = false;
@@ -1858,6 +1893,9 @@ int gk_vdec_avs2_decoder_cmd(struct gk_vdec_ctx *ctx,
 		} else {
 			v4l2_m2m_clear_state(m2m);
 			vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m));
+			avs->cap_width = ctx->dst_fmt.width;
+			avs->cap_height = ctx->dst_fmt.height;
+			avs->cap_pixfmt = ctx->dst_fmt.pixelformat;
 			avs->capture_configured = true;
 			avs->eos = false;
 			avs->drain = false;

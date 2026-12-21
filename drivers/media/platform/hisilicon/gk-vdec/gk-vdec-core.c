@@ -19,6 +19,8 @@
 #include <media/videobuf2-vmalloc.h>
 #endif
 
+#include <uapi/linux/histb-vpss.h>
+#include "../histb-vpss.h"
 #include "gk-vdec.h"
 
 int gk_vdec_uv_order_override = -1;
@@ -28,6 +30,10 @@ MODULE_PARM_DESC(uv_order, "Override VDH DOWN+0x20 uv_order (-1=default NV21, 0/
 int gk_vdec_force_linear = -1;
 module_param_named(force_linear, gk_vdec_force_linear, int, 0644);
 MODULE_PARM_DESC(force_linear, "Override VDH linear output (-1=auto tiled, 0=tiled, 1=linear)");
+
+static bool gk_vdec_use_vpss = true;
+module_param_named(use_vpss, gk_vdec_use_vpss, bool, 0644);
+MODULE_PARM_DESC(use_vpss, "Use hardware VPSS for tiled 8/10-bit detiling (default=1)");
 
 static const u32 gk_vdec_out_formats[] = {
 	V4L2_PIX_FMT_H264_SLICE,
@@ -50,6 +56,7 @@ static const u32 gk_vdec_cap_formats[] = {
 	V4L2_PIX_FMT_NV12,
 	V4L2_PIX_FMT_NV21,
 	V4L2_PIX_FMT_P010,
+	V4L2_PIX_FMT_HISTB_TILED_10,
 };
 
 const struct v4l2_event gk_vdec_eos_event = {
@@ -104,6 +111,7 @@ int gk_vdec_dma_alloc(struct gk_vdec_dev *vdec, struct gk_vdec_dma_buf *buf,
 
 	buf->size = size;
 	buf->noncoherent = noncoherent;
+	buf->cpu_dirty = noncoherent;
 	return 0;
 }
 
@@ -122,17 +130,21 @@ void gk_vdec_dma_free(struct gk_vdec_dev *vdec, struct gk_vdec_dma_buf *buf)
 void gk_vdec_dma_sync_for_device(struct gk_vdec_dev *vdec,
 				 struct gk_vdec_dma_buf *buf)
 {
-	if (buf->noncoherent && buf->cpu)
+	if (buf->noncoherent && buf->cpu && buf->cpu_dirty) {
 		dma_sync_single_for_device(vdec->dev, buf->dma, buf->size,
 					   DMA_BIDIRECTIONAL);
+		buf->cpu_dirty = false;
+	}
 }
 
 void gk_vdec_dma_sync_for_cpu(struct gk_vdec_dev *vdec,
 			      struct gk_vdec_dma_buf *buf)
 {
-	if (buf->noncoherent && buf->cpu)
+	if (buf->noncoherent && buf->cpu) {
 		dma_sync_single_for_cpu(vdec->dev, buf->dma, buf->size,
 					DMA_BIDIRECTIONAL);
+		buf->cpu_dirty = true;
+	}
 }
 
 int gk_vdec_ensure_bitstream(struct gk_vdec_ctx *ctx, size_t required,
@@ -239,18 +251,23 @@ int gk_vdec_ensure_frame_buf(struct gk_vdec_ctx *ctx,
 
 	/*
 	 * Direct zero-copy decode into CAPTURE vb2 buffer when:
-	 *  - 8-bit linear output enabled
-	 *  - CAPTURE format matches VDH native NV21 (or NV12 if uv_order==0 test)
-	 *  - CAPTURE buffer stride == VDH pitch and size covers VDH padded layout
+	 *  - 8-bit linear output matches VDH native NV21 (or NV12 if uv_order==0)
+	 *  - OR 10-bit tiled HT10 direct VDH -> VDP scanout (zero VPSS, zero CPU)
 	 */
-	want_direct = linear && !ten_bit &&
-		      ctx->dst_fmt.bytesperline == pitch &&
-		      dst_size >= recon_size &&
-		      gk_vdec_dma_ok(dst_dma, dst_size) &&
-		      IS_ALIGNED(dst_dma, 16) &&
-		      (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV21 ||
-		       (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV12 &&
-			gk_vdec_uv_order_override == 0));
+	want_direct = ((linear && !ten_bit &&
+			ctx->dst_fmt.bytesperline == pitch &&
+			dst_size >= recon_size &&
+			gk_vdec_dma_ok(dst_dma, dst_size) &&
+			IS_ALIGNED(dst_dma, 16) &&
+			(ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV21 ||
+			 (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV12 &&
+			  gk_vdec_uv_order_override == 0))) ||
+		       (!linear && ten_bit &&
+			ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10 &&
+			ctx->dst_fmt.bytesperline == pitch &&
+			dst_size >= recon_size &&
+			gk_vdec_dma_ok(dst_dma, dst_size) &&
+			IS_ALIGNED(dst_dma, 64)));
 
 	if (frame->recon_valid &&
 	    frame->width == width && frame->height == height &&
@@ -387,6 +404,7 @@ static void gk_vdec_detile_uv(u8 *dst, u32 dst_stride, const u8 *src,
 {
 	u32 tiles_x = width >> 6;
 	u32 tail = width & 63U;
+	u64 tmp[8];
 	u32 yc, tx;
 
 	for (yc = 0; yc < c_height; yc++) {
@@ -399,19 +417,23 @@ static void gk_vdec_detile_uv(u8 *dst, u32 dst_stride, const u8 *src,
 			u32 mr = ry ^ ((tx & 1U) << 2);
 			const u8 *s = trow + ((size_t)tx << 9) + (mr << 6);
 
-			if (swap_uv)
-				gk_vdec_copy_swap_uv(drow + (tx << 6), s, 64);
-			else
+			if (swap_uv) {
+				gk_vdec_copy_swap_uv((u8 *)tmp, s, 64);
+				memcpy(drow + (tx << 6), tmp, 64);
+			} else {
 				memcpy(drow + (tx << 6), s, 64);
+			}
 		}
 		if (tail) {
 			u32 mr = ry ^ ((tiles_x & 1U) << 2);
 			const u8 *s = trow + ((size_t)tiles_x << 9) + (mr << 6);
 
-			if (swap_uv)
-				gk_vdec_copy_swap_uv(drow + (tiles_x << 6), s, tail);
-			else
+			if (swap_uv) {
+				gk_vdec_copy_swap_uv((u8 *)tmp, s, tail);
+				memcpy(drow + (tiles_x << 6), tmp, tail);
+			} else {
 				memcpy(drow + (tiles_x << 6), s, tail);
+			}
 		}
 	}
 }
@@ -420,6 +442,7 @@ static void gk_vdec_detile_uv(u8 *dst, u32 dst_stride, const u8 *src,
  * Detile GK6323 VDH 10-bit 8+2b tiled NV21 -> linear P010 (16-bit LE, upper 10 bits, NV12 UV).
  * High 8-bit plane uses 64x16 Y / 64x8 C bank-swizzled tiles; low 2-bit plane uses
  * 64x2 (32-byte) blocks matching factory pdt_get_ynb_data / pdt_get_cnb_data.
+ * Stage each 64-pixel tile row in L1 before bursting to write-combining vb2 buffers.
  */
 static void gk_vdec_detile_p010(__le16 *dst, u32 dst_stride_u16, u32 dst_h,
 				const struct gk_vdec_frame_buf *frame,
@@ -432,6 +455,8 @@ static void gk_vdec_detile_p010(__le16 *dst, u32 dst_stride_u16, u32 dst_h,
 	u32 pitch = frame->pitch;
 	u32 s2b = frame->stride_2b;
 	__le16 *dst_uv = dst + (size_t)dst_stride_u16 * dst_h;
+	__le64 tmp64[16];
+	__le16 *tmp16 = (__le16 *)tmp64;
 	u32 y, yc, col, k;
 
 	for (y = 0; y < copy_h; y++) {
@@ -450,21 +475,20 @@ static void gk_vdec_detile_p010(__le16 *dst, u32 dst_stride_u16, u32 dst_h,
 
 			for (k = 0; k + 4U <= len; k += 4U) {
 				u8 l = lo[k >> 2];
+				u64 p0 = ((u64)hi[k + 0] << 8) | ((u64)(l & 3U) << 6);
+				u64 p1 = ((u64)hi[k + 1] << 8) | ((u64)((l >> 2) & 3U) << 6);
+				u64 p2 = ((u64)hi[k + 2] << 8) | ((u64)((l >> 4) & 3U) << 6);
+				u64 p3 = ((u64)hi[k + 3] << 8) | ((u64)((l >> 6) & 3U) << 6);
 
-				drow[col + k + 0] = cpu_to_le16(((u16)hi[k + 0] << 8) |
-								((u16)(l & 3U) << 6));
-				drow[col + k + 1] = cpu_to_le16(((u16)hi[k + 1] << 8) |
-								((u16)((l >> 2) & 3U) << 6));
-				drow[col + k + 2] = cpu_to_le16(((u16)hi[k + 2] << 8) |
-								((u16)((l >> 4) & 3U) << 6));
-				drow[col + k + 3] = cpu_to_le16(((u16)hi[k + 3] << 8) |
-								((u16)((l >> 6) & 3U) << 6));
+				tmp64[k >> 2] = cpu_to_le64(p0 | (p1 << 16) |
+							    (p2 << 32) | (p3 << 48));
 			}
 			for (; k < len; k++) {
 				u8 l = (lo[k >> 2] >> ((k & 3U) * 2U)) & 3U;
 
-				drow[col + k] = cpu_to_le16(((u16)hi[k] << 8) | ((u16)l << 6));
+				tmp16[k] = cpu_to_le16(((u16)hi[k] << 8) | ((u16)l << 6));
 			}
+			memcpy(drow + col, tmp64, len * sizeof(__le16));
 		}
 	}
 
@@ -483,20 +507,35 @@ static void gk_vdec_detile_p010(__le16 *dst, u32 dst_stride_u16, u32 dst_h,
 			const u8 *lo = ltrow + ((size_t)tx << 5);
 			u32 len = min_t(u32, c_w - col, 64U);
 
-			for (k = 0; k + 2U <= len; k += 2U) {
+			for (k = 0; k + 4U <= len; k += 4U) {
+				u8 l = lo[k >> 2];
+				u64 s0 = ((u64)hi[k + 0] << 8) | ((u64)(l & 3U) << 6);
+				u64 s1 = ((u64)hi[k + 1] << 8) | ((u64)((l >> 2) & 3U) << 6);
+				u64 s2 = ((u64)hi[k + 2] << 8) | ((u64)((l >> 4) & 3U) << 6);
+				u64 s3 = ((u64)hi[k + 3] << 8) | ((u64)((l >> 6) & 3U) << 6);
+
+				if (swap_uv)
+					tmp64[k >> 2] = cpu_to_le64(s1 | (s0 << 16) |
+								    (s3 << 32) | (s2 << 48));
+				else
+					tmp64[k >> 2] = cpu_to_le64(s0 | (s1 << 16) |
+								    (s2 << 32) | (s3 << 48));
+			}
+			for (; k + 2U <= len; k += 2U) {
 				u8 l = lo[k >> 2];
 				u32 sh = (k & 3U) * 2U;
 				u16 s0 = ((u16)hi[k + 0] << 8) | ((u16)((l >> sh) & 3U) << 6);
 				u16 s1 = ((u16)hi[k + 1] << 8) | ((u16)((l >> (sh + 2U)) & 3U) << 6);
 
 				if (swap_uv) {
-					drow[col + k + 0] = cpu_to_le16(s1);
-					drow[col + k + 1] = cpu_to_le16(s0);
+					tmp16[k + 0] = cpu_to_le16(s1);
+					tmp16[k + 1] = cpu_to_le16(s0);
 				} else {
-					drow[col + k + 0] = cpu_to_le16(s0);
-					drow[col + k + 1] = cpu_to_le16(s1);
+					tmp16[k + 0] = cpu_to_le16(s0);
+					tmp16[k + 1] = cpu_to_le16(s1);
 				}
 			}
+			memcpy(drow + col, tmp64, len * sizeof(__le16));
 		}
 	}
 }
@@ -517,6 +556,66 @@ void gk_vdec_present_frame(struct gk_vdec_ctx *ctx,
 	if (frame->direct_capture) {
 		vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
 		return;
+	}
+
+	/*
+	 * Uncompressed 10-bit SP_TILE drops the 2-bit LSB plane on GK6323/MV310
+	 * VPSS (SDK asserts XDP_DATA_WTH_8 when dcmp_mode == 0). Keep exact
+	 * 10-bit P010 reconstruction on the CPU path (or HT10 direct zero-copy
+	 * to VDP), while 8-bit NV12/NV21 output (including from 10-bit streams
+	 * via the high-8-bit tile plane and optional single-pass ZME downscale)
+	 * runs completely on hardware VPSS at 0% CPU.
+	 */
+	if (ctx->vdec->vpss && gk_vdec_use_vpss && !frame->linear &&
+	    !frame->monochrome &&
+	    ctx->dst_fmt.pixelformat != V4L2_PIX_FMT_P010 &&
+	    ctx->dst_fmt.pixelformat != V4L2_PIX_FMT_HISTB_TILED_10 &&
+	    frame->recon.dma &&
+	    frame->width >= 64U && frame->height >= 64U &&
+	    ctx->dst_fmt.width >= 64U && ctx->dst_fmt.height >= 64U &&
+	    ctx->dst_fmt.width <= frame->width &&
+	    ctx->dst_fmt.height <= frame->height &&
+	    frame->width < ctx->dst_fmt.width * 16U &&
+	    frame->height < ctx->dst_fmt.height * 16U &&
+	    IS_ALIGNED(frame->width, 4U) && IS_ALIGNED(frame->height, 2U) &&
+	    IS_ALIGNED(ctx->dst_fmt.width, 4U) && IS_ALIGNED(ctx->dst_fmt.height, 2U) &&
+	    IS_ALIGNED(dst_stride, 64U)) {
+		dma_addr_t dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
+		size_t dst_size = vb2_plane_size(&dst->vb2_buf, 0);
+
+		if (dst_dma && IS_ALIGNED(dst_dma, 64U) && dst_size >= payload) {
+			struct histb_vpss_frame vf = {
+				.input_layout = HISTB_VPSS_INPUT_GK6323_TILE,
+				.input_dma = frame->recon.dma,
+				.input_size = frame->recon.size,
+				.output_dma = dst_dma,
+				.output_size = dst_size,
+				.input_width = frame->width,
+				.input_height = frame->height,
+				.width = ctx->dst_fmt.width,
+				.height = ctx->dst_fmt.height,
+				.input_stride = frame->pitch,
+				.input_height_align = 64U,
+				.input_y_offset = 0,
+				.input_c_offset = frame->y_bytes,
+				.input_c_stride = frame->pitch,
+				.input_ten_bit = false,
+				.output_ten_bit = false,
+				.input_nv21 = (gk_vdec_uv_order_override != 0),
+				.output_nv21 = (ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_NV21),
+				.output_stride = dst_stride,
+				.output_c_offset = dst_stride * dst_h,
+			};
+			int vret = histb_vpss_detile(ctx->vdec->vpss, &vf);
+
+			if (!vret) {
+				vb2_set_plane_payload(&dst->vb2_buf, 0, payload);
+				return;
+			}
+			dev_warn_once(ctx->vdec->dev,
+				      "VPSS hardware detile failed (%d), falling back to CPU\n",
+				      vret);
+		}
 	}
 
 	dst_cpu = vb2_plane_vaddr(&dst->vb2_buf, 0);
@@ -622,19 +721,37 @@ void gk_vdec_fill_cap_fmt(struct v4l2_pix_format *pix,
 	u32 h = pix->height ?: src->height;
 	bool p010 = (pix->pixelformat == V4L2_PIX_FMT_P010) &&
 		    gk_vdec_src_supports_10bit(src->pixelformat);
+	bool ht10 = (pix->pixelformat == V4L2_PIX_FMT_HISTB_TILED_10) &&
+		    (src->pixelformat == V4L2_PIX_FMT_HEVC_SLICE ||
+		     src->pixelformat == V4L2_PIX_FMT_VP9_FRAME);
 
-	if (mb_align) {
-		w = ALIGN(w, 16U);
-		h = ALIGN(h, 16U);
-	}
-	w = clamp_t(u32, w, GK_VDEC_MIN_WIDTH, GK_VDEC_MAX_WIDTH);
-	h = clamp_t(u32, h, GK_VDEC_MIN_HEIGHT, GK_VDEC_MAX_HEIGHT);
+	if (ht10) {
+		u32 pitch, padded_h;
 
-	if (p010) {
+		w = clamp_t(u32, src->width, GK_VDEC_MIN_WIDTH, GK_VDEC_MAX_WIDTH);
+		h = clamp_t(u32, src->height, GK_VDEC_MIN_HEIGHT, GK_VDEC_MAX_HEIGHT);
+		pitch = gk_vdec_vdh_pitch(w);
+		padded_h = ALIGN(h, 64U);
+		pix->pixelformat = V4L2_PIX_FMT_HISTB_TILED_10;
+		pix->bytesperline = pitch;
+		pix->sizeimage = (pitch * padded_h * 15U) / 8U + SZ_1K;
+	} else if (p010) {
+		if (mb_align) {
+			w = ALIGN(w, 16U);
+			h = ALIGN(h, 16U);
+		}
+		w = clamp_t(u32, w, GK_VDEC_MIN_WIDTH, GK_VDEC_MAX_WIDTH);
+		h = clamp_t(u32, h, GK_VDEC_MIN_HEIGHT, GK_VDEC_MAX_HEIGHT);
 		pix->pixelformat = V4L2_PIX_FMT_P010;
-		pix->bytesperline = ALIGN(w, 2U) * 2U;
+		pix->bytesperline = ALIGN(ALIGN(w, 2U) * 2U, 64U);
 		pix->sizeimage = pix->bytesperline * (h + DIV_ROUND_UP(h, 2U));
 	} else {
+		if (mb_align) {
+			w = ALIGN(w, 16U);
+			h = ALIGN(h, 16U);
+		}
+		w = clamp_t(u32, w, GK_VDEC_MIN_WIDTH, GK_VDEC_MAX_WIDTH);
+		h = clamp_t(u32, h, GK_VDEC_MIN_HEIGHT, GK_VDEC_MAX_HEIGHT);
 		if (pix->pixelformat != V4L2_PIX_FMT_NV21)
 			pix->pixelformat = V4L2_PIX_FMT_NV12;
 		if (gk_vdec_force_linear == 1) {
@@ -688,12 +805,14 @@ static void gk_vdec_fill_out_fmt(struct v4l2_pix_format *pix)
 	pix->field = V4L2_FIELD_NONE;
 	pix->bytesperline = 0;
 	{
-		u32 max_out = (w <= 1920U && h <= 1088U) ?
-			      SZ_2M : (GK_VDEC_MAX_BITSTREAM / 2U);
+		u32 min_out = (fourcc == V4L2_PIX_FMT_AVS2) ? SZ_2M :
+			      gk_vdec_src_is_stateful(fourcc) ? SZ_1M : SZ_64K;
+		u32 max_out = (fourcc == V4L2_PIX_FMT_AVS2 || w > 1920U || h > 1088U) ?
+			      (GK_VDEC_MAX_BITSTREAM / 2U) : SZ_2M;
 
 		pix->sizeimage = clamp_t(u32,
 					 pix->sizeimage ?: GK_VDEC_DEFAULT_BITSTREAM,
-					 SZ_64K, max_out);
+					 min_out, max_out);
 	}
 	if (!pix->colorspace)
 		pix->colorspace = V4L2_COLORSPACE_REC709;
@@ -863,10 +982,7 @@ static void gk_vdec_device_run(void *priv)
 	src->sequence = ctx->src_seq++;
 
 	if (!ret) {
-		if (held) {
-			src->flags |= V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
-		} else {
-			src->flags &= ~V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
+		if (!held) {
 			gk_vdec_present_frame(ctx, vb2_to_gk_frame(dst), dst);
 			dst->sequence = ctx->dst_seq++;
 		}
@@ -900,10 +1016,32 @@ static int gk_vdec_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 	u32 size = V4L2_TYPE_IS_OUTPUT(vq->type) ?
 		   ctx->src_fmt.sizeimage : ctx->dst_fmt.sizeimage;
 
-	if (!V4L2_TYPE_IS_OUTPUT(vq->type) &&
-	    gk_vdec_src_is_stateful(ctx->src_fmt.pixelformat) &&
-	    !*nbuffers)
-		*nbuffers = 2U;
+	if (V4L2_TYPE_IS_OUTPUT(vq->type) &&
+	    ctx->src_fmt.pixelformat == V4L2_PIX_FMT_AVS2) {
+		/*
+		 * AVS2 copies compressed packets into ctx->bitstream on the
+		 * CPU; cap OUTPUT pool count so 2 MiB bitstream buffers do not
+		 * crowd out 4K10 DPB surfaces in the 384 MiB media CMA pool.
+		 */
+		if (*nbuffers > 4U)
+			*nbuffers = 4U;
+	} else if (!V4L2_TYPE_IS_OUTPUT(vq->type) &&
+		   gk_vdec_src_is_stateful(ctx->src_fmt.pixelformat)) {
+		/*
+		 * Stateful codecs own an internal DPB and copy/detile into
+		 * CAPTURE buffers on emit; cap CAPTURE pool size so 4K P010
+		 * leaves enough media CMA for internal DPB surfaces and VENC,
+		 * while keeping at least 4 buffers to avoid M2M transcode
+		 * pipeline deadlock when userspace holds 2+ frames in flight.
+		 */
+		u32 max_cap = max_t(u32, 4U,
+				    (u32)((96U * SZ_1M) / max_t(u32, size, 1U)));
+
+		if (!*nbuffers)
+			*nbuffers = 2U;
+		else if (*nbuffers > max_cap)
+			*nbuffers = max_cap;
+	}
 
 	if (*nplanes)
 		return (*nplanes == 1 && sizes[0] >= size) ? 0 : -EINVAL;
@@ -1154,13 +1292,19 @@ static int gk_vdec_enum_fmt_cap(struct file *file, void *priv,
 				struct v4l2_fmtdesc *f)
 {
 	struct gk_vdec_ctx *ctx = fh_to_gk_ctx(file_to_v4l2_fh(file));
-	u32 count = gk_vdec_src_supports_10bit(ctx->src_fmt.pixelformat) ?
-		    ARRAY_SIZE(gk_vdec_cap_formats) :
-		    (ARRAY_SIZE(gk_vdec_cap_formats) - 1U);
+	u32 count = 2U;
+
+	if (gk_vdec_src_supports_10bit(ctx->src_fmt.pixelformat))
+		count = (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_HEVC_SLICE ||
+			 ctx->src_fmt.pixelformat == V4L2_PIX_FMT_VP9_FRAME) ?
+			4U : 3U;
 
 	if (f->index >= count)
 		return -EINVAL;
 	f->pixelformat = gk_vdec_cap_formats[f->index];
+	if (f->pixelformat == V4L2_PIX_FMT_HISTB_TILED_10)
+		strscpy(f->description, "HiSTB VDH tiled 10-bit 4:2:0",
+			sizeof(f->description));
 	return 0;
 }
 
@@ -1296,7 +1440,9 @@ static int gk_vdec_g_selection(struct file *file, void *priv,
 	switch (s->target) {
 	case V4L2_SEL_TGT_COMPOSE:
 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
-		if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_AVS2)
+		if (ctx->src_fmt.pixelformat == V4L2_PIX_FMT_AVS2 &&
+		    ctx->dst_fmt.width == ctx->src_fmt.width &&
+		    ctx->dst_fmt.height == ctx->src_fmt.height)
 			gk_vdec_avs2_get_display_size(ctx, &disp_w, &disp_h);
 		s->r.left = 0;
 		s->r.top = 0;
@@ -1365,6 +1511,97 @@ static int gk_vdec_subscribe_event(struct v4l2_fh *fh,
 	}
 }
 
+static long gk_vdec_default_ioctl(struct file *file, void *priv,
+				  bool valid_prio, unsigned int cmd, void *arg)
+{
+	struct gk_vdec_ctx *ctx = fh_to_gk_ctx(file_to_v4l2_fh(file));
+	struct histb_vpss_dei_request *job = arg;
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
+	struct vb2_buffer *source[4], *dst;
+	struct histb_vpss_dei_frame frame = {};
+	struct histb_vpss_field fields[4];
+	dma_addr_t field[4], output;
+	u32 stride = ctx->dst_fmt.bytesperline;
+	u32 size = ctx->dst_fmt.sizeimage;
+	unsigned int i;
+	bool mcdi;
+
+	if (cmd != VIDIOC_HISTB_VPSS_DEI)
+		return -ENOTTY;
+	if (!ctx->vdec->vpss)
+		return -EOPNOTSUPP;
+	if (!valid_prio)
+		return -EBUSY;
+	mcdi = job->flags & HISTB_VPSS_DEI_MCDI_EN;
+	if (job->flags & HISTB_VPSS_DEI_TNR_EN)
+		return -EOPNOTSUPP;
+	if ((job->target_width && job->target_width != ctx->dst_fmt.width) ||
+	    (job->target_height && job->target_height != ctx->dst_fmt.height))
+		return -EOPNOTSUPP;
+	if (q->memory != VB2_MEMORY_MMAP)
+		return -EINVAL;
+	if (ctx->dst_fmt.pixelformat != V4L2_PIX_FMT_NV12 ||
+	    ctx->dst_fmt.width > 1920 || ctx->dst_fmt.height > 1088 ||
+	    (ctx->dst_fmt.height & 1) || (job->bottom_mask & ~0xfU) ||
+	    (job->flags & ~(HISTB_VPSS_DEI_TOP_FIELD_FIRST |
+			    HISTB_VPSS_DEI_MCDI_EN | HISTB_VPSS_DEI_TNR_EN)))
+		return -EINVAL;
+
+	dst = vb2_get_buffer(q, job->destination);
+	if (!dst || dst->state != VB2_BUF_STATE_DEQUEUED ||
+	    dst->num_planes != 1 || dst->planes[0].data_offset ||
+	    size > vb2_plane_size(dst, 0))
+		return -EINVAL;
+	output = vb2_dma_contig_plane_dma_addr(dst, 0);
+	if (!output)
+		return -EOPNOTSUPP;
+	for (i = 0; i < ARRAY_SIZE(source); i++) {
+		dma_addr_t base;
+
+		source[i] = vb2_get_buffer(q, job->source[i]);
+		if (!source[i] || source[i] == dst ||
+		    source[i]->state != VB2_BUF_STATE_DEQUEUED ||
+		    source[i]->num_planes != 1 ||
+		    source[i]->planes[0].data_offset ||
+		    vb2_plane_size(source[i], 0) < size ||
+		    vb2_get_plane_payload(source[i], 0) < size)
+			return -EINVAL;
+		base = vb2_dma_contig_plane_dma_addr(source[i], 0);
+		if (!base)
+			return -EOPNOTSUPP;
+		field[i] = base + ((job->bottom_mask & BIT(i)) ? stride : 0);
+		if (mcdi)
+			fields[i] = (struct histb_vpss_field) {
+				.addr = base,
+				.timestamp = source[i]->timestamp,
+				.bottom = !!(job->bottom_mask & BIT(i)),
+			};
+	}
+
+	frame.ref_dma = field[0];
+	frame.cur_dma = field[1];
+	frame.nxt1_dma = field[2];
+	frame.nxt2_dma = field[3];
+	frame.width = ctx->dst_fmt.width;
+	frame.height = ctx->dst_fmt.height / 2;
+	frame.stride = stride;
+	frame.output_stride = stride;
+	frame.top_field_first = job->flags & HISTB_VPSS_DEI_TOP_FIELD_FIRST;
+	frame.bottom_field = job->bottom_mask & BIT(1);
+	frame.field_bottom = job->bottom_mask;
+	frame.field_bottom_valid = true;
+	if (mcdi) {
+		struct histb_vpss_mcdi *mcdi_state = NULL;
+		int ret;
+
+		ret = histb_vpss_mcdi_process(ctx->vdec->vpss, &mcdi_state,
+					      &frame, fields, output);
+		histb_vpss_mcdi_free(mcdi_state);
+		return ret;
+	}
+	return histb_vpss_dei(ctx->vdec->vpss, &frame, output);
+}
+
 static const struct v4l2_ioctl_ops gk_vdec_ioctl_ops = {
 	.vidioc_querycap		= gk_vdec_querycap,
 	.vidioc_enum_fmt_vid_out	= gk_vdec_enum_fmt_out,
@@ -1383,6 +1620,7 @@ static const struct v4l2_ioctl_ops gk_vdec_ioctl_ops = {
 	.vidioc_dqbuf			= v4l2_m2m_ioctl_dqbuf,
 	.vidioc_prepare_buf		= v4l2_m2m_ioctl_prepare_buf,
 	.vidioc_create_bufs		= v4l2_m2m_ioctl_create_bufs,
+	.vidioc_remove_bufs		= v4l2_m2m_ioctl_remove_bufs,
 	.vidioc_expbuf			= v4l2_m2m_ioctl_expbuf,
 	.vidioc_streamon		= v4l2_m2m_ioctl_streamon,
 	.vidioc_streamoff		= v4l2_m2m_ioctl_streamoff,
@@ -1390,6 +1628,7 @@ static const struct v4l2_ioctl_ops gk_vdec_ioctl_ops = {
 	.vidioc_decoder_cmd		= gk_vdec_decoder_cmd,
 	.vidioc_subscribe_event		= gk_vdec_subscribe_event,
 	.vidioc_unsubscribe_event	= v4l2_event_unsubscribe,
+	.vidioc_default			= gk_vdec_default_ioctl,
 };
 
 /* ---------- V4L2 Controls ---------- */
@@ -1639,13 +1878,22 @@ static int gk_vdec_probe(struct platform_device *pdev)
 	mutex_init(&vdec->dev_mutex);
 	platform_set_drvdata(pdev, vdec);
 
+	vdec->vpss = histb_vpss_get(dev);
+	if (IS_ERR(vdec->vpss)) {
+		ret = PTR_ERR(vdec->vpss);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_info(dev, "VPSS unavailable (%d), using CPU detile\n", ret);
+		vdec->vpss = NULL;
+	}
+
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
-		return ret;
+		goto err_vpss;
 
 	ret = gk_vdec_hw_init(vdec, pdev);
 	if (ret)
-		return ret;
+		goto err_vpss;
 
 	vdec->mdev.dev = dev;
 	strscpy(vdec->mdev.model, "Goke GK6323V100C VDH", sizeof(vdec->mdev.model));
@@ -1703,6 +1951,8 @@ err_v4l2:
 err_mdev:
 	media_device_cleanup(&vdec->mdev);
 	gk_vdec_hw_deinit(vdec);
+err_vpss:
+	histb_vpss_put(vdec->vpss);
 	return ret;
 }
 
@@ -1717,6 +1967,7 @@ static void gk_vdec_remove(struct platform_device *pdev)
 	v4l2_device_unregister(&vdec->v4l2_dev);
 	media_device_cleanup(&vdec->mdev);
 	gk_vdec_hw_deinit(vdec);
+	histb_vpss_put(vdec->vpss);
 }
 
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
