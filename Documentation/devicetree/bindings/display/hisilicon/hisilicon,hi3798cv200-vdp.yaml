@@ -46,6 +46,7 @@ properties:
       - description: Second HD graphics fetch clock (physical G1)
       - description: Third HD graphics fetch clock (physical G3)
       - description: Secondary video fetch clock (V1)
+      - description: High-definition display writeback clock
   clock-names:
     minItems: 4
     items:
@@ -59,6 +60,7 @@ properties:
       - const: graphics1
       - const: graphics3
       - const: video1
+      - const: wbc_hd
   resets:
     maxItems: 1
 
@@ -135,9 +137,10 @@ examples:
                  <&crg HISTB_VO_BP_CLK>,
                  <&crg HISTB_VDP_G1_CLK>,
                  <&crg HISTB_VDP_G3_CLK>,
-                 <&crg HISTB_VDP_V1_CLK>;
+                 <&crg HISTB_VDP_V1_CLK>,
+                 <&crg HISTB_VDP_WBC_HD_CLK>;
         clock-names = "bus", "hd", "config", "core", "video", "graphics", "bp",
-                      "graphics1", "graphics3", "video1";
+                      "graphics1", "graphics3", "video1", "wbc_hd";
         resets = <&crg 0xd8 30>;
         reset-names = "vdp";
 

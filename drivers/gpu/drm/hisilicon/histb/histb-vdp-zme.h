@@ -7,6 +7,7 @@
 #define HISTB_VDP_CV200_ZME_SIZE 1024
 #define HISTB_VDP_CV200_GP0_COEF_SIZE 1024
 #define HISTB_VDP_CV200_GP0_VCOEF_OFFSET 512
+#define HISTB_VDP_MV310_GP0_COEF_SIZE 512
 
 /**
  * histb_vdp_cv200_build_zme - build the normal CV200 full-tap FIR DMA image
@@ -52,6 +53,21 @@ void histb_vdp_cv200_build_zme(void *buffer, u32 src_width, u32 src_height,
 			     u32 dst_width, u32 dst_height);
 
 /**
+ * histb_vdp_mv310_build_zme - build the MV310/GK6323 V0 ZME1 Q6 FIR DMA image
+ * @buffer: writable CPU buffer of at least HISTB_VDP_CV200_ZME_SIZE bytes
+ * @src_width: nonzero input luma width in pixels
+ * @src_height: nonzero input luma height in pixels
+ * @dst_width: nonzero scaler-output luma width in pixels
+ * @dst_height: nonzero scaler-output luma height in pixels
+ *
+ * Uses the same 1024-byte 12x10-bit record layout as CV200 (LH8 at +0, CH4 at
+ * +256, LV6 at +512, CV4 at +768), but with MV310/GK6323 Q6 (sum = 64)
+ * reduced-tap filter coefficients instead of CV200 Q9 (sum = 512) weights.
+ */
+void histb_vdp_mv310_build_zme(void *buffer, u32 src_width, u32 src_height,
+			       u32 dst_width, u32 dst_height);
+
+/**
  * histb_vdp_cv200_build_gp0_bilinear - build an immutable graphics FIR image
  * @buffer: at least HISTB_VDP_CV200_GP0_COEF_SIZE writable bytes
  *
@@ -66,5 +82,16 @@ void histb_vdp_cv200_build_zme(void *buffer, u32 src_width, u32 src_height,
  * retain unchanged until device teardown; this is not a V0 coefficient image.
  */
 void histb_vdp_cv200_build_gp0_bilinear(void *buffer);
+
+/**
+ * histb_vdp_mv310_build_gp0_bilinear - build MV310/GK6323 GP0 Q6 bilinear table
+ * @buffer: at least HISTB_VDP_MV310_GP0_COEF_SIZE writable bytes
+ *
+ * MV310/GK6323 GP0 ZME consumes a single 384-byte DMA table via
+ * PARA_ADDR_VHD_CHN16 (0x0e84): 128 bytes H (8 phases x 8 s16, Q6 sum=64,
+ * reversed per 8-word row) followed by 256 bytes V (16 phases x 8 s16,
+ * Q6 sum=64, reversed per 8-word row).
+ */
+void histb_vdp_mv310_build_gp0_bilinear(void *buffer);
 
 #endif /* __HISTB_VDP_ZME_H__ */

@@ -35,6 +35,40 @@ void histb_vdp_cv200_hdr_bt2020_csc(void __iomem *base);
 
 #define HISTB_VDP_DV_META_MIN_LEN	71
 #define HISTB_VDP_DV_META_MAX_LEN	1023
+#define HISTB_CV200_HDR_COEF_SIZE	24576
+
+enum histb_cv200_vhdr_mode {
+	HISTB_CV200_VHDR_OFF = 0,
+	HISTB_CV200_VHDR_HDR10_TO_SDR,
+	HISTB_CV200_VHDR_HLG_TO_SDR,
+	HISTB_CV200_VHDR_SDR_TO_HDR10,
+	HISTB_CV200_VHDR_SDR_TO_HLG,
+	HISTB_CV200_VHDR_HDR10_TO_HLG,
+	HISTB_CV200_VHDR_HLG_TO_HDR10,
+};
+
+enum histb_cv200_ghdr_mode {
+	HISTB_CV200_GHDR_OFF = 0,
+	HISTB_CV200_GHDR_SDR_TO_HDR10,
+	HISTB_CV200_GHDR_SDR_TO_HLG,
+};
+
+/*
+ * Hi3798CV200 standalone Graphics Display Management (GDM, 0x3700..0x383c) for
+ * SDR OSD/UI composition over HDR10 or HLG output, and full VDM+CVM1 HiHDR
+ * video tone mapping / EOTF cross-conversion (HDR10/HLG <-> SDR, HDR10 <-> HLG)
+ * into the RGB CBM1 display domain.
+ * Caller owns the 24 KiB coherent DMA buffer (4 KiB aligned) and final HDR_UPD.
+ */
+void histb_vdp_cv200_ghdr_program(void __iomem *base, void *coef_cpu,
+				  dma_addr_t coef_dma,
+				  enum histb_cv200_ghdr_mode mode);
+void histb_vdp_cv200_ghdr_disable(void __iomem *base);
+
+void histb_vdp_cv200_vhdr_program(void __iomem *base, void *coef_cpu,
+				  dma_addr_t coef_dma,
+				  enum histb_cv200_vhdr_mode mode);
+void histb_vdp_cv200_vhdr_disable(void __iomem *base);
 
 /*
  * Hi3798CV200 TV-Led Standard Dolby Vision (RGB 8-bit tunneling) helpers.
