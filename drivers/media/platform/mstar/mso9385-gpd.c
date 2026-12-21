@@ -9,6 +9,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_reserved_mem.h>
@@ -49,6 +50,8 @@
 #define GPD_SPARE1		0x030
 #define GPD_BOFFSET		0x038
 #define GPD_ROI_ALPHA		0x054
+#define GPD_PNG_KEY_R		0x058
+#define GPD_PNG_KEY_G		0x05c
 #define GPD_BLK_STATUS		0x060
 #define GPD_BLK_DONE		BIT(0)
 #define GPD_OUTPUT_MODE		GENMASK(5, 3)
@@ -64,9 +67,11 @@
 #define GPD_PNG_TYPE		0x128
 #define GPD_PNG_DONE		BIT(1)
 #define GPD_PNG_COLOUR		GENMASK(4, 2)
+#define GPD_PNG_ADAM7		BIT(5)
 #define GPD_PNG_DEPTH		GENMASK(13, 11)
-#define GPD_PNG_DEPTH_8		3
 #define GPD_PNG_COMPRESS	GENMASK(10, 9)
+#define GPD_PNG_KEY_EN		BIT(15)
+#define GPD_PNG_KEY_B		0x12c
 #define GPD_FRUN_CNT		0x140
 #define GPD_STATUS		0x14c
 #define GPD_PGEND		GENMASK(14, 13)
@@ -76,6 +81,7 @@
 #define GPD_INT_MASK		GENMASK(4, 0)
 #define GPD_SCALE		0x184
 #define GPD_SCALE_EN		BIT(13)
+#define GPD_PALETTE		0x19c
 #define GPD_LTABLE		0x1a4
 #define GPD_DTABLE		0x1ac
 #define GPD_FIFO_POP(n)		(0x240 + 4 * ((n) - 1))
@@ -84,6 +90,8 @@
 #define GPD_MAX_BITS		15
 #define GPD_LIT_COUNT		288
 #define GPD_DIST_COUNT		32
+#define PNG_PALETTE_SIZE	256
+#define PNG_COLOUR_INDEXED	3
 #define PNG_PLTE 0x504c5445U
 #define PNG_TRNS 0x74524e53U
 #define PNG_IHDR 0x49484452U
@@ -91,9 +99,13 @@
 #define PNG_IEND 0x49454e44U
 
 struct gpd_png_image {
-	u32 width, height;
-	u8 colour, channels;
-	u32 zlib_bytes;
+	u32 width, height, zlib_bytes;
+	u16 key[3];
+	u16 palette_entries, alpha_entries;
+	u8 colour, depth, bpp;
+	bool transparent, adam7;
+	u8 palette[PNG_PALETTE_SIZE][3];
+	u8 alpha[PNG_PALETTE_SIZE];
 };
 
 struct gpd_dev {
@@ -199,7 +211,7 @@ static int gpd_parse_png(const u8 *data, size_t size, struct gpd_png_image *im,
 		u32 len = get_unaligned_be32(c);
 		u32 type = get_unaligned_be32(c + 4);
 		u32 expected_crc, crc;
-		u8 name[4], ihdr[13];
+		u8 name[4], ihdr[13], trns[6];
 		unsigned int i;
 
 		if (len > size - pos - 12 || (type == PNG_IHDR) != (pos == sizeof(sig)))
@@ -228,39 +240,84 @@ static int gpd_parse_png(const u8 *data, size_t size, struct gpd_png_image *im,
 				return -EINVAL;
 			memcpy(ihdr, payload, len);
 			payload = ihdr;
+		} else if (type == PNG_PLTE) {
+			if (idat || im->transparent || im->palette_entries ||
+			    !len || len > sizeof(im->palette) || len % 3 ||
+			    !(im->colour & 2))
+				return -EINVAL;
+			im->palette_entries = len / 3;
+			if (im->colour == PNG_COLOUR_INDEXED) {
+				if (im->palette_entries > BIT(im->depth))
+					return -EINVAL;
+				memcpy(im->palette, payload, len);
+				payload = (const u8 *)im->palette;
+			}
+		} else if (type == PNG_TRNS) {
+			if (idat || im->transparent || im->alpha_entries)
+				return -EINVAL;
+			if (im->colour == PNG_COLOUR_INDEXED) {
+				if (!len || len > im->palette_entries)
+					return -EINVAL;
+				memcpy(im->alpha, payload, len);
+				im->alpha_entries = len;
+				payload = im->alpha;
+			} else {
+				if (!((im->colour == 0 && len == 2) ||
+				      (im->colour == 2 && len == sizeof(trns))))
+					return -EINVAL;
+				memcpy(trns, payload, len);
+				payload = trns;
+			}
 		}
 		crc = crc32_le(~0U, name, sizeof(name));
 		if ((crc32_le(crc, payload, len) ^ ~0U) != expected_crc)
 			return -EBADMSG;
 
 		switch (type) {
-		case PNG_IHDR:
+		case PNG_IHDR: {
+			u8 depth = ihdr[8], channels;
+
 			im->width = get_unaligned_be32(ihdr);
 			im->height = get_unaligned_be32(ihdr + 4);
 			im->colour = ihdr[9];
 			if (!im->width || !im->height || im->width > GPD_MAX_DIM ||
 			    im->height > GPD_MAX_DIM)
 				return -EINVAL;
-			if (ihdr[8] != 8 || ihdr[10] || ihdr[11] || ihdr[12])
+			if (ihdr[10] || ihdr[11] || ihdr[12] > 1 || !is_power_of_2(depth) ||
+			    depth > (im->colour == PNG_COLOUR_INDEXED ? 8 : 16) ||
+			    (depth < 8 && im->colour && im->colour != PNG_COLOUR_INDEXED))
 				return -EOPNOTSUPP;
 			switch (im->colour) {
-			case 0: im->channels = 1; break;
-			case 2: im->channels = 3; break;
-			case 4: im->channels = 2; break;
-			case 6: im->channels = 4; break;
+			case 0: channels = 1; break;
+			case 2: channels = 3; break;
+			case PNG_COLOUR_INDEXED: channels = 1; break;
+			case 4: channels = 2; break;
+			case 6: channels = 4; break;
 			default: return -EOPNOTSUPP;
 			}
+			im->depth = depth;
+			im->bpp = channels * depth;
+			im->adam7 = ihdr[12];
 			break;
+		}
 		case PNG_IDAT:
+			if (im->colour == PNG_COLOUR_INDEXED && !im->palette_entries)
+				return -EINVAL;
 			break;
 		case PNG_IEND:
 			return !len && pos + 12 == size && im->zlib_bytes >= 7 ? 0 : -EINVAL;
 		case PNG_PLTE:
-			if (idat || !len || len > 768 || len % 3 || !(im->colour & 2))
-				return -EINVAL;
 			break;
 		case PNG_TRNS:
-			return -EOPNOTSUPP;
+			if (im->colour == PNG_COLOUR_INDEXED)
+				break;
+			for (i = 0; i < len / 2; i++) {
+				im->key[i] = get_unaligned_be16(trns + 2 * i);
+				if (im->key[i] >= BIT(im->depth))
+					return -EINVAL;
+			}
+			im->transparent = true;
+			break;
 		default:
 			if (!(name[0] & 0x20))
 				return -EOPNOTSUPP;
@@ -610,12 +667,11 @@ static int gpd_fifo_header(struct gpd_ctx *ctx, struct gpd_bits *bits,
 }
 
 static int gpd_run_blocks(struct gpd_ctx *ctx, const struct gpd_png_image *im,
-			 const u8 *data, struct gpd_deflate *deflate,
+			 const u8 *data, struct gpd_deflate *deflate, u32 limit,
 			 unsigned long deadline)
 {
 	struct gpd_dev *gpd = ctx->gpd;
 	struct gpd_bits bits = { .data = data, .end = (im->zlib_bytes - 4) * 8 };
-	u32 limit = (im->width * im->channels + 1) * im->height;
 	u32 window = 1U << ((data[0] >> 4) + 8), out = 0;
 	int ret, header, previous = -1;
 
@@ -710,12 +766,80 @@ static int gpd_run_blocks(struct gpd_ctx *ctx, const struct gpd_png_image *im,
 	return 0;
 }
 
+static void gpd_load_palette(struct gpd_dev *gpd, const struct gpd_png_image *im)
+{
+	unsigned int i;
+
+	/* The port advances on each RGBA entry; reset starts it at index zero. */
+	for (i = 0; i < PNG_PALETTE_SIZE; i++) {
+		u32 rgba = 0;
+
+		if (i < im->palette_entries) {
+			const u8 *rgb = im->palette[i];
+
+			rgba = (u32)rgb[0] << 24 | (u32)rgb[1] << 16 | (u32)rgb[2] << 8 |
+			       (i < im->alpha_entries ? im->alpha[i] : 255);
+		}
+		writew(rgba, gpd->regs + GPD_PALETTE);
+		writew(rgba >> 16, gpd->regs + GPD_PALETTE + 4);
+	}
+}
+
+static u32 gpd_program_scan(struct gpd_dev *gpd, const struct gpd_png_image *im)
+{
+	static const u8 adam7[][4] = {
+		/* x start, y start, x step, y step */
+		{ 0, 0, 8, 8 }, { 4, 0, 8, 8 }, { 0, 4, 4, 8 },
+		{ 2, 0, 4, 4 }, { 0, 2, 2, 4 }, { 1, 0, 2, 2 },
+		{ 0, 1, 1, 2 },
+	};
+	u32 flags = 0, len = 0;
+	unsigned int i;
+
+	if (!im->adam7) {
+		u32 row_bytes = DIV_ROUND_UP(im->width * im->bpp, 8);
+
+		writew(row_bytes - 1, gpd->regs + GPD_SCAN_WIDTH);
+		writew(im->height - 1, gpd->regs + GPD_SCAN_HEIGHT);
+		len = (row_bytes + 1) * im->height;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(adam7); i++) {
+			const u8 *pass = adam7[i];
+			u32 width = DIV_ROUND_UP(im->width - min_t(u32, im->width, pass[0]),
+						 pass[2]);
+			u32 height = DIV_ROUND_UP(im->height - min_t(u32, im->height, pass[1]),
+						  pass[3]);
+			u32 row_bytes = DIV_ROUND_UP(width * im->bpp, 8);
+
+			writew(row_bytes - 1, gpd->regs + GPD_SCAN_WIDTH + i * 4);
+			writew(height - 1, gpd->regs + GPD_SCAN_HEIGHT + i * 4);
+			if (width && height)
+				len += (row_bytes + 1) * height;
+		}
+		/* Gate the five passes with a start coordinate greater than one. */
+		if (im->width > 4)
+			flags |= BIT(0);
+		if (im->height > 4)
+			flags |= BIT(1);
+		if (im->width > 2)
+			flags |= BIT(2);
+		if (im->height > 2)
+			flags |= BIT(3);
+		if (im->width > 1)
+			flags |= BIT(4);
+	}
+	gpd_update(gpd, GPD_EOB_SCA_LSIZE, GPD_SCAN_FLAGS | GPD_LTABLE_SIZE,
+		   FIELD_PREP(GPD_SCAN_FLAGS, flags) | GPD_LIT_COUNT);
+	return len;
+}
+
 static int gpd_decode(struct gpd_ctx *ctx, const struct gpd_png_image *im,
 		      const u8 *data, u32 in_bus, u32 out_bus)
 {
 	struct gpd_dev *gpd = ctx->gpd;
 	struct gpd_deflate *deflate;
 	unsigned long deadline = jiffies + msecs_to_jiffies(GPD_TIMEOUT_MS);
+	u32 scan_len;
 	bool select, mask0, mask1;
 	u16 clock;
 	unsigned int i;
@@ -753,16 +877,23 @@ static int gpd_decode(struct gpd_ctx *ctx, const struct gpd_png_image *im,
 	gpd_update(gpd, GPD_PITCH, GENMASK(14, 0), ctx->cap.bytesperline / 8);
 	writew(im->width, gpd->regs + GPD_WIDTH);
 	writew(im->height, gpd->regs + GPD_HEIGHT);
-	writew(im->width * im->channels - 1, gpd->regs + GPD_SCAN_WIDTH);
-	writew(im->height - 1, gpd->regs + GPD_SCAN_HEIGHT);
+	scan_len = gpd_program_scan(gpd, im);
 	gpd_update(gpd, GPD_SCALE, GPD_SCALE_EN, 0);
 	gpd_update(gpd, GPD_ROI_ALPHA, GENMASK(8, 0), 0xff << 1);
 	gpd_update(gpd, GPD_BITPOS_DSIZE, GENMASK(15, 10), 32 << 10);
+	if (im->colour == PNG_COLOUR_INDEXED) {
+		gpd_load_palette(gpd, im);
+	} else if (im->transparent) {
+		/* Compare the full sample before reducing it to 8 bits. */
+		writew(im->key[0], gpd->regs + GPD_PNG_KEY_R);
+		writew(im->key[1], gpd->regs + GPD_PNG_KEY_G);
+		writew(im->key[2], gpd->regs + GPD_PNG_KEY_B);
+	}
 	writew(FIELD_PREP(GPD_PNG_COLOUR, im->colour) |
-	       FIELD_PREP(GPD_PNG_DEPTH, GPD_PNG_DEPTH_8),
+	       FIELD_PREP(GPD_PNG_DEPTH, ilog2(im->depth)) |
+	       (im->adam7 ? GPD_PNG_ADAM7 : 0) |
+	       (im->transparent ? GPD_PNG_KEY_EN : 0),
 	       gpd->regs + GPD_PNG_TYPE);
-	gpd_update(gpd, GPD_EOB_SCA_LSIZE, GPD_SCAN_FLAGS | GPD_LTABLE_SIZE,
-		   GPD_LIT_COUNT);
 	gpd_update(gpd, GPD_FRUN_CNT, GENMASK(25, 0), GENMASK(25, 0));
 	gpd_update(gpd, GPD_STATUS, GPD_PGEND, 0);
 	gpd_update(gpd, GPD_BSTART, GENMASK(30, 0), in_bus);
@@ -781,7 +912,7 @@ static int gpd_decode(struct gpd_ctx *ctx, const struct gpd_png_image *im,
 	}
 	if (!ret) {
 		gpd_toggle(gpd, GPD_PNG_GO);
-		ret = gpd_run_blocks(ctx, im, data, deflate, deadline);
+		ret = gpd_run_blocks(ctx, im, data, deflate, scan_len, deadline);
 	}
 	if (!ret) {
 		gpd_update(gpd, GPD_PNG_TYPE, GPD_PNG_DONE, GPD_PNG_DONE);
@@ -815,7 +946,7 @@ static void gpd_worker(struct work_struct *work)
 	const u8 *data = vb2_plane_vaddr(&src->vb2_buf, 0);
 	size_t size = vb2_get_plane_payload(&src->vb2_buf, 0);
 	size_t in_size = ALIGN(size + GPD_BITSTREAM_PAD, GPD_BITSTREAM_PAD);
-	struct gpd_png_image im;
+	struct gpd_png_image im = {};
 	dma_addr_t dma;
 	u32 in_bus, out_bus;
 	u8 *input;
@@ -952,7 +1083,7 @@ static int gpd_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *d
 	for (i = 0; i < ARRAY_SIZE(queues); i++) {
 		struct vb2_queue *q = queues[i];
 		q->type = i ? V4L2_BUF_TYPE_VIDEO_CAPTURE : V4L2_BUF_TYPE_VIDEO_OUTPUT;
-		q->io_modes = VB2_MMAP;
+		q->io_modes = i ? (VB2_MMAP | VB2_DMABUF) : VB2_MMAP;
 		q->drv_priv = ctx;
 		q->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 		q->ops = &gpd_qops;

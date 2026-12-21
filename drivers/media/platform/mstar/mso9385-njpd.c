@@ -639,7 +639,7 @@ static int njpd_queue_init(void *priv, struct vb2_queue *src,
 
 	memset(dst, 0, sizeof(*dst));
 	dst->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	dst->io_modes = VB2_MMAP;
+	dst->io_modes = VB2_MMAP | VB2_DMABUF;
 	dst->drv_priv = ctx;
 	dst->ops = &njpd_qops;
 	dst->mem_ops = &vb2_dma_contig_memops;

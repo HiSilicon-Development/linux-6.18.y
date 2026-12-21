@@ -521,7 +521,7 @@ static int mso9385_ge_queue_init(void *priv, struct vb2_queue *src,
 
 	memset(src, 0, sizeof(*src));
 	src->type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-	src->io_modes = VB2_MMAP;
+	src->io_modes = VB2_MMAP | VB2_DMABUF;
 	src->drv_priv = ctx;
 	src->ops = &mso9385_ge_qops;
 	src->mem_ops = &vb2_dma_contig_memops;
@@ -535,7 +535,7 @@ static int mso9385_ge_queue_init(void *priv, struct vb2_queue *src,
 
 	memset(dst, 0, sizeof(*dst));
 	dst->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	dst->io_modes = VB2_MMAP;
+	dst->io_modes = VB2_MMAP | VB2_DMABUF;
 	dst->drv_priv = ctx;
 	dst->ops = &mso9385_ge_qops;
 	dst->mem_ops = &vb2_dma_contig_memops;
