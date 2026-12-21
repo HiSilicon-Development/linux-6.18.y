@@ -79,14 +79,31 @@
 
 	sound {
 		compatible = "simple-audio-card";
-		simple-audio-card,name = "CM311-5S-HDMI";
+		simple-audio-card,name = "CM311-5S-Audio";
+		#address-cells = <1>;
+		#size-cells = <0>;
 
-		simple-audio-card,cpu {
-			sound-dai = <&aiao 2>;
+		simple-audio-card,dai-link@0 {
+			reg = <0>;
+			cpu {
+				sound-dai = <&aiao 2>;
+			};
+			codec {
+				sound-dai = <&hdmi>;
+			};
 		};
 
-		simple-audio-card,codec {
-			sound-dai = <&hdmi>;
+		simple-audio-card,dai-link@1 {
+			reg = <1>;
+			format = "i2s";
+			bitclock-master = <&analog_sound_cpu>;
+			frame-master = <&analog_sound_cpu>;
+			analog_sound_cpu: cpu {
+				sound-dai = <&aiao 0>;
+			};
+			codec {
+				sound-dai = <&tianlai>;
+			};
 		};
 	};
 };
@@ -97,7 +114,16 @@
 
 &emmc {
 	bus-width = <8>;
-	max-frequency = <12500000>;
+	max-frequency = <200000000>;
+	cap-mmc-highspeed;
+	mmc-ddr-1_8v;
+	mmc-hs200-1_8v;
+	clk-phase-legacy = <315 180>;
+	clk-phase-mmc-hs = <315 180>;
+	clk-phase-mmc-ddr52 = <90 90>;
+	clk-phase-mmc-hs200 = <0 90>;
+	no-sd;
+	no-sdio;
 	non-removable;
 	status = "okay";
 };
@@ -114,6 +140,11 @@
 	status = "okay";
 };
 
+&gpio0 { status = "okay"; };
+&gpio1 { status = "okay"; };
+&gpio2 { status = "okay"; };
+&gpio3 { status = "okay"; };
+
 &gpio4 {
 	status = "okay";
 };
@@ -122,9 +153,20 @@
 	status = "okay";
 };
 
+&gpio6 { status = "okay"; };
+&gpio7 { status = "okay"; };
+&gpio8 { status = "okay"; };
+
+&i2c0 { status = "okay"; };
+&i2c1 { status = "okay"; };
+&i2c2 { status = "okay"; };
+
 &sdio {
 	bus-width = <4>;
-	max-frequency = <25000000>;
+	max-frequency = <50000000>;
+	cap-sd-highspeed;
+	clk-phase-legacy = <0 180>;
+	clk-phase-sd-hs = <0 180>;
 	mmc-pwrseq = <&wlan_pwrseq>;
 	post-power-on-delay-ms = <100>;
 	non-removable;
@@ -147,6 +189,7 @@
 
 &vdec {
 	memory-region = <&media_smmu_mem>;
+	hisilicon,vpss = <&vpss>;
 	status = "okay";
 };
 
@@ -155,6 +198,10 @@
 };
 
 &png {
+	status = "okay";
+};
+
+&tde {
 	status = "okay";
 };
 
@@ -172,7 +219,12 @@
 	status = "okay";
 };
 
+&tianlai {
+	status = "okay";
+};
+
 &aiao {
+	hisilicon,tx-channel = <1>;
 	hisilicon,spdif-tx-channel = <0>;
 	hisilicon,spdif-tx-pad = <0>;
 	status = "okay";
