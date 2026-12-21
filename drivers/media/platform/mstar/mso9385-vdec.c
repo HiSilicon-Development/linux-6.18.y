@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MStar MSO9385 (C2P) VPU-R2 + HVD/EVD Stateful V4L2 Video Decoder Driver
+ * MStar MSO9385 (C2P) VPU-R2 + HVD/EVD/MVD Stateful V4L2 Video Decoder Driver
  *
  * Supports hardware-accelerated decoding via the VPU-R2 coprocessor firmware
- * (mstar/fwVPU.bin) driving the HVD (H.264) and EVD (HEVC, VP9) engines.
+ * (mstar/fwVPU.bin) driving the HVD, EVD and MVD engines.
  */
 
 #include <linux/bits.h>
@@ -20,6 +20,7 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/time64.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
@@ -36,10 +37,10 @@
 
 #include <soc/mstar/miu.h>
 
-static bool p010_output = true;
+static bool p010_output;
 module_param(p010_output, bool, 0644);
 MODULE_PARM_DESC(p010_output,
-		 "Report P010 as the preferred CAPTURE format for 10-bit EVD streams");
+		 "Auto-upgrade NV12 CAPTURE to P010 on 10-bit EVD streams (default off for FFmpeg/Kodi compatibility)");
 
 #define VDEC_NAME		"mso9385-vdec"
 #define VDEC_FW_NAME		"mstar/fwVPU.bin"
@@ -149,9 +150,31 @@ MODULE_PARM_DESC(p010_output,
 #define CLK_MVD_F0		0x2f0
 #define CLK_MVD_F1		0x2f1
 #define CLK_EVD_PPU		0x2f4
+#define CLK_BDMA		0x398
 
 #define MVD_REG_FALLBACK_PA	0x1f202200ULL
 #define MVD_REG_FALLBACK_SZ	0x200
+#define BDMA_REG_FALLBACK_PA	0x1f201200ULL
+#define BDMA_REG_FALLBACK_SZ	0x80
+
+/* BDMA channel 0 register offsets relative to bdma base (0x1f201200) */
+#define BDMA_CH0_CTRL		0x00
+#define BDMA_CH0_STATUS		0x04
+#define BDMA_CH0_DEV		0x08
+#define BDMA_CH0_CFG		0x0c
+#define BDMA_CH0_SRC_L		0x10
+#define BDMA_CH0_SRC_H		0x14
+#define BDMA_CH0_DST_L		0x18
+#define BDMA_CH0_DST_H		0x1c
+#define BDMA_CH0_LEN_L		0x20
+#define BDMA_CH0_LEN_H		0x24
+
+#define BDMA_CTRL_TRIG		BIT(0)
+#define BDMA_STAT_QUEUED	BIT(0)
+#define BDMA_STAT_BUSY		BIT(1)
+#define BDMA_STAT_DONE		BIT(3)
+#define BDMA_STAT_CLR_ALL	0x001c
+#define BDMA_DEV_MIU0_TO_MIU0	0x4140
 
 /* CHIPTOP offset relative to chiptop base (0x1f203c00) */
 #define CHIPTOP_VPU_EN		0x054
@@ -174,7 +197,8 @@ MODULE_PARM_DESC(p010_output,
 #define VDEC_CODEC_MVD_H263	0x01
 #define VDEC_CODEC_MVD_VC1	0x04
 #define VDEC_CODEC_MVD_WMV3	0x05
-#define VDEC_CODEC_MVD_MPEG2	0x10
+/* The vendor VDEC API uses the same MVD mode for MPEG-1 and MPEG-2. */
+#define VDEC_CODEC_MVD_MPEG12	0x10
 
 /* VPU Firmware Commands */
 #define VPU_CMD_DUAL_MODE	0x0003010a
@@ -330,7 +354,7 @@ static const struct mso9385_vdec_fmt vdec_out_fmts[] = {
 	},
 	{
 		.fourcc = V4L2_PIX_FMT_MPEG2,
-		.codec_sel = VDEC_CODEC_MVD_MPEG2,
+		.codec_sel = VDEC_CODEC_MVD_MPEG12,
 		.is_mvd = true,
 		.is_output = true,
 	},
@@ -358,6 +382,12 @@ static const struct mso9385_vdec_fmt vdec_out_fmts[] = {
 		.is_mvd = true,
 		.is_output = true,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_MPEG1,
+		.codec_sel = VDEC_CODEC_MVD_MPEG12,
+		.is_mvd = true,
+		.is_output = true,
+	},
 };
 
 static const struct mso9385_vdec_fmt vdec_cap_fmts[] = {
@@ -373,11 +403,21 @@ static const struct mso9385_vdec_fmt vdec_cap_fmts[] = {
 		.fourcc = V4L2_PIX_FMT_P010,
 		.is_output = false,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_NV12_32L16,
+		.is_output = false,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_P010_32L16,
+		.is_output = false,
+	},
 };
 
 #define VDEC_CAP_NV12		0
 #define VDEC_CAP_NV12_16L32	1
 #define VDEC_CAP_P010		2
+#define VDEC_CAP_NV12_32L16	3
+#define VDEC_CAP_P010_32L16	4
 
 struct mso9385_vdec_dev {
 	struct device *dev;
@@ -386,6 +426,7 @@ struct mso9385_vdec_dev {
 	struct video_device vfd;
 	struct mutex dev_mutex;		/* V4L2 ioctl / vb2 lock */
 	struct mutex hw_mutex;		/* Hardware VPU-R2 ownership */
+	struct mutex bdma_mutex;	/* Hardware BDMA ch0 ownership */
 
 	void __iomem *vpu_base;		/* 0x1f200600 */
 	void __iomem *hvd_base;		/* 0x1f203600 */
@@ -395,14 +436,17 @@ struct mso9385_vdec_dev {
 	void __iomem *chiptop_base;	/* 0x1f203c00 */
 	void __iomem *evd_miu_base;	/* 0x1f221300 */
 	void __iomem *sram_pwr_base;	/* 0x1f2e2400 */
+	void __iomem *bdma_base;	/* 0x1f201200 */
 
 	int hvd_irq;
 	int evd_irq;
 
-	/* Internal hardware pool (vdec_mem: FW + SHM + ES + DPB) */
+	/* Internal hardware pool (vdec_mem: FW + SHM + ES in WC, DPB in WB) */
+	size_t cma_size;
 	phys_addr_t pool_pa;
 	size_t pool_size;
 	void *pool_va;
+	void *fb_va;
 	u32 fw_miu;
 	u32 es_miu;
 	u32 fb_miu;
@@ -413,6 +457,7 @@ struct mso9385_vdec_dev {
 	size_t fw_size;
 
 	struct workqueue_struct *wq;
+	spinlock_t tasks_lock;		/* Protects tasks[] for IRQ wakeup */
 	struct mso9385_vdec_ctx *tasks[VDEC_MAX_TASKS];
 	bool evd_avs2_primed;
 };
@@ -458,6 +503,8 @@ struct mso9385_vdec_ctx {
 	u32 cap_seq;
 	u32 idle_polls;
 	u64 last_pts_ns;
+	unsigned long drain_jiffies;
+	unsigned long last_harvest_jiffies;
 
 	struct delayed_work worker;
 };
@@ -467,10 +514,52 @@ static u32 vdec_shm_off(unsigned int task)
 	return VDEC_SHM_OFF + task * VDEC_TASK_STRIDE;
 }
 
+static void vdec_inval_fb_range(const void *addr, size_t len)
+{
+#ifdef CONFIG_ARM64
+	u64 ctr, line;
+	unsigned long start, end;
+
+	if (!len)
+		return;
+	asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	line = 4UL << ((ctr >> 16) & 0xf);
+	start = round_down((unsigned long)addr, line);
+	end = round_up((unsigned long)addr + len, line);
+	for (; start < end; start += line)
+		asm volatile("dc ivac, %0" :: "r"(start) : "memory");
+	dsb(sy);
+#endif
+}
+
+static const u8 *vdec_fb_read_ptr(struct mso9385_vdec_dev *d,
+				  u32 miu_addr, size_t len)
+{
+	const u8 *p = (const u8 *)d->fb_va + (miu_addr - d->fb_miu);
+
+	vdec_inval_fb_range(p, len);
+	return p;
+}
+
+static const u8 *vdec_pool_read_va(struct mso9385_vdec_dev *d,
+				   u32 off, size_t size)
+{
+	if (off <= VDEC_FB_OFF && size <= VDEC_FB_OFF - off)
+		return (const u8 *)d->pool_va + off;
+	if (off >= VDEC_FB_OFF && off <= d->pool_size &&
+	    size <= d->pool_size - off) {
+		const u8 *p = (const u8 *)d->fb_va + (off - VDEC_FB_OFF);
+
+		vdec_inval_fb_range(p, size);
+		return p;
+	}
+	return NULL;
+}
+
 static bool vdec_dual_capable(const struct mso9385_vdec_fmt *fmt)
 {
-	return fmt->fourcc == V4L2_PIX_FMT_H264 ||
-	       fmt->fourcc == V4L2_PIX_FMT_HEVC;
+	/* Keep the full DPB available to HEVC for 4K 10-bit streams. */
+	return fmt->fourcc == V4L2_PIX_FMT_H264;
 }
 
 static inline struct mso9385_vdec_ctx *file_to_ctx(struct file *file)
@@ -1130,13 +1219,19 @@ create:
 	}
 
 	/* 9. Enable DispQ outside mode and start playback */
-	vdec_send_cmd_dram(d, HVD_CMD_ENABLE_DISPQ, 1, ctx->task);
-	vdec_send_cmd_dram(d, HVD_CMD_DISP_OUTSIDE, 1, ctx->task);
+	ret = vdec_send_cmd_dram(d, HVD_CMD_ENABLE_DISPQ, 1, ctx->task);
+	if (ret)
+		goto err_stop;
+	ret = vdec_send_cmd_dram(d, HVD_CMD_DISP_OUTSIDE, 1, ctx->task);
+	if (ret)
+		goto err_stop;
 	usleep_range(2000, 3000);
 	shm[3415] &= ~2;
 	wmb();
 	mstar_flush_miu_pipe();
-	vdec_send_cmd_dram(d, HVD_CMD_PLAY, 0, ctx->task);
+	ret = vdec_send_cmd_dram(d, HVD_CMD_PLAY, 0, ctx->task);
+	if (ret)
+		goto err_stop;
 	usleep_range(3000, 4000);
 
 	ctx->dispq_size = READ_ONCE(*(u16 *)(shm + SHM_DISPQ_SIZE_OFF));
@@ -1440,7 +1535,7 @@ static int mvd_hw_boot_task(struct mso9385_vdec_ctx *ctx)
 	mvd_send_addr_cmd(d, 0x58, int_miu + 0x1000, 0);  /* FrameInfo */
 	memset(shm + 0x1000, 0, 0x400);
 	mvd_send_addr_cmd(d, 0x55, int_miu + 0x2000, 0);  /* Header */
-	if (fmt->codec_sel != VDEC_CODEC_MVD_MPEG2) {
+	if (fmt->codec_sel != VDEC_CODEC_MVD_MPEG12) {
 		*(u32 *)(shm + 0x2020) = 30000;
 		wmb();
 		mstar_flush_miu_pipe();
@@ -1493,10 +1588,11 @@ static int mvd_hw_boot_task(struct mso9385_vdec_ctx *ctx)
 	mv_miu = dp_miu + 0x80000;
 	mvd_send_addr_cmd(d, 0x15, mv_miu, 0);		  /* MV */
 
-	/* 9. Enable SLQ (McuMode=2) + MStreamer mode and start playback */
+	/* 9. Enable SLQ (McuMode=2) and start playback */
 	mvd_send_cmd(d, 0x6f, 2, 0, 0, 0, 0);	/* SetMcuMode(2) - SLQ */
-	mvd_send_cmd(d, 0x6e, 1, 0, 0, 0, 0);	/* SetMStreamerMode(1) */
-	mvd_send_cmd(d, 0x85, 0, 0, 0, 0, 0);	/* SetFileModeAVSync(0) */
+	mvd_send_cmd(d, 0x6e, 0, 0, 0, 0, 0);	/* SetMStreamerMode(0) */
+	mvd_send_cmd(d, 0x85, 1, 0, 0, 0, 0);	/* SetFileModeAVSync(PTS) */
+	mvd_send_cmd(d, 0x4d, 0xff, 0, 0, 0, 0); /* SetFileModeAVSync step 2 */
 	mvd_send_cmd(d, 0x0a, 0, 0, 0, 0, 0);	/* EnableAVSync(0) */
 	mvd_send_cmd(d, 0x84, 1, 0, 0, 0, 0);	/* SetDisplayFinishMode(1) */
 	mvd_send_cmd(d, 0x36, 0, 0, 0, 0, 0);	/* SkipToIFrame */
@@ -1608,8 +1704,14 @@ static void vdec_hw_stop(struct mso9385_vdec_ctx *ctx)
 			break;
 		usleep_range(500, 1000);
 	}
-	ctx->hw_started = false;
-	d->tasks[ctx->task] = NULL;
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&d->tasks_lock, flags);
+		ctx->hw_started = false;
+		d->tasks[ctx->task] = NULL;
+		spin_unlock_irqrestore(&d->tasks_lock, flags);
+	}
 	if (d->tasks[0] || d->tasks[1])
 		return;
 
@@ -1776,15 +1878,154 @@ static void untile_nv12_32x16(const u8 *src_y, const u8 *src_uv,
  * Stateful Decode Worker (Feed ES -> VBBU & Harvest DispQ -> CAPTURE)
  * -------------------------------------------------------------------------- */
 
+static bool vdec_fourcc_is_tiled(u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_NV12_16L32 ||
+	       fourcc == V4L2_PIX_FMT_NV12_32L16 ||
+	       fourcc == V4L2_PIX_FMT_P010_32L16;
+}
+
+static int vdec_bdma_copy(struct mso9385_vdec_dev *d,
+			  u32 src_miu, u32 dst_miu, u32 len)
+{
+	void __iomem *bdma = d->bdma_base;
+	u16 stat;
+	int ret;
+
+	if (!bdma)
+		return -ENODEV;
+	if (!len)
+		return 0;
+
+	/* Ensure BDMA clock is enabled (HAL_BDMA_SetClk: clear [3:2,0], set bit 2) */
+	if (d->clkgen_base) {
+		u16 clk = readw(d->clkgen_base + CLK_BDMA);
+
+		if ((clk & 0x000d) != 0x0004)
+			writew((clk & 0xfff2) | 0x0004, d->clkgen_base + CLK_BDMA);
+	}
+
+	ret = readw_poll_timeout_atomic(bdma + BDMA_CH0_STATUS, stat,
+					!(stat & (BDMA_STAT_QUEUED | BDMA_STAT_BUSY)),
+					5, 50000);
+	if (ret)
+		return ret;
+
+	writew(BDMA_STAT_CLR_ALL, bdma + BDMA_CH0_STATUS);
+	writew(BDMA_DEV_MIU0_TO_MIU0, bdma + BDMA_CH0_DEV);
+	writew(0, bdma + BDMA_CH0_CFG);
+	writew(src_miu & 0xffff, bdma + BDMA_CH0_SRC_L);
+	writew(src_miu >> 16, bdma + BDMA_CH0_SRC_H);
+	writew(dst_miu & 0xffff, bdma + BDMA_CH0_DST_L);
+	writew(dst_miu >> 16, bdma + BDMA_CH0_DST_H);
+	writew(len & 0xffff, bdma + BDMA_CH0_LEN_L);
+	writew(len >> 16, bdma + BDMA_CH0_LEN_H);
+	wmb();
+	mstar_flush_miu_pipe();
+	writew(BDMA_CTRL_TRIG, bdma + BDMA_CH0_CTRL);
+
+	if (len >= SZ_512K) {
+		ret = readw_poll_timeout(bdma + BDMA_CH0_STATUS, stat,
+					 (stat & BDMA_STAT_DONE) ||
+					 !(stat & (BDMA_STAT_QUEUED | BDMA_STAT_BUSY)),
+					 50, 200000);
+	} else {
+		ret = readw_poll_timeout_atomic(bdma + BDMA_CH0_STATUS, stat,
+						(stat & BDMA_STAT_DONE) ||
+						!(stat & (BDMA_STAT_QUEUED | BDMA_STAT_BUSY)),
+						2, 50000);
+	}
+
+	writew(BDMA_STAT_CLR_ALL, bdma + BDMA_CH0_STATUS);
+	mstar_flush_miu_pipe();
+	return ret;
+}
+
+static int vdec_bdma_copy_2d(struct mso9385_vdec_dev *d,
+			     u32 src_miu, u32 dst_miu,
+			     u32 dst_row_bytes, u32 src_row_bytes, u32 rows)
+{
+	u32 i;
+	int ret;
+
+	if (!rows || !dst_row_bytes)
+		return 0;
+	if (src_row_bytes == dst_row_bytes)
+		return vdec_bdma_copy(d, src_miu, dst_miu, dst_row_bytes * rows);
+
+	for (i = 0; i < rows; i++) {
+		ret = vdec_bdma_copy(d, src_miu + i * src_row_bytes,
+				     dst_miu + i * dst_row_bytes,
+				     dst_row_bytes);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void vdec_copy_tiled_cpu(u8 *dst, const u8 *src, u32 rows,
+				u32 dst_row, u32 src_row)
+{
+	u32 i;
+
+	if (src_row == dst_row) {
+		memcpy(dst, src, (size_t)dst_row * rows);
+		return;
+	}
+
+	/* The firmware may pad each tile row beyond the negotiated stride. */
+	for (i = 0; i < rows; i++)
+		memcpy(dst + (size_t)i * dst_row, src + (size_t)i * src_row, dst_row);
+}
+
+static void vdec_copy_nt32(u8 *dst, const u8 *src_y, const u8 *src_uv,
+			   u32 height, u32 dst_stride, u32 src_stride)
+{
+	vdec_copy_tiled_cpu(dst, src_y, DIV_ROUND_UP(height, 32),
+			    dst_stride * 32, src_stride * 32);
+	vdec_copy_tiled_cpu(dst + (size_t)dst_stride * ALIGN(height, 32), src_uv,
+			    DIV_ROUND_UP(DIV_ROUND_UP(height, 2), 32),
+			    dst_stride * 32, src_stride * 32);
+}
+
+static void vdec_p010_32l16_layout(u32 width, u32 height,
+				   u32 *msb_stride, u32 *lsb_stride,
+				   u32 *y_msb_sz, u32 *y_lsb_sz,
+				   u32 *uv_msb_sz, u32 *uv_lsb_sz)
+{
+	u32 ms = ALIGN(width, 32);
+	u32 ls = ALIGN(ms, EVD_2BIT_TILE_W) / 4;
+
+	*msb_stride = ms;
+	*lsb_stride = ls;
+	*y_msb_sz = ALIGN(ms * ALIGN(height, 16), 256);
+	*y_lsb_sz = ls * ALIGN(height, EVD_2BIT_TILE_H);
+	*uv_msb_sz = ALIGN(ms * ALIGN(height, 32) / 2, 256);
+	*uv_lsb_sz = ls * ALIGN(height / 2, EVD_2BIT_TILE_H);
+}
+
 static void vdec_cap_geometry(u32 fourcc, u32 width, u32 height,
 			      u32 *bpl, u32 *sizeimage)
 {
-	u32 align_w = fourcc == V4L2_PIX_FMT_NV12_16L32 ? 16 : 32;
-	u32 align_h = fourcc == V4L2_PIX_FMT_NV12_16L32 ? 32 : 2;
-	u32 cpp = fourcc == V4L2_PIX_FMT_P010 ? 2 : 1;
+	if (fourcc == V4L2_PIX_FMT_NV12_16L32) {
+		*bpl = ALIGN(width, 16);
+		*sizeimage = *bpl * (ALIGN(height, 32) +
+				     ALIGN(DIV_ROUND_UP(height, 2), 32));
+	} else if (fourcc == V4L2_PIX_FMT_NV12_32L16) {
+		*bpl = ALIGN(width, 32);
+		*sizeimage = *bpl * (ALIGN(height, 16) +
+				     ALIGN(DIV_ROUND_UP(height, 2), 16));
+	} else if (fourcc == V4L2_PIX_FMT_P010_32L16) {
+		u32 ms, ls, ym, yl, uvm, uvl;
 
-	*bpl = ALIGN(width, align_w) * cpp;
-	*sizeimage = *bpl * ALIGN(height, align_h) * 3 / 2;
+		vdec_p010_32l16_layout(width, height, &ms, &ls,
+				       &ym, &yl, &uvm, &uvl);
+		*bpl = ms * 2;
+		*sizeimage = ym + yl + uvm + uvl;
+	} else {
+		*bpl = ALIGN(width, 32) * (fourcc == V4L2_PIX_FMT_P010 ? 2 : 1);
+		*sizeimage = *bpl * ALIGN(height, 2) * 3 / 2;
+	}
 }
 
 /* Defaults for absent VUI; present fields are read independently below. */
@@ -1825,11 +2066,11 @@ static void vdec_update_colorimetry(struct mso9385_vdec_ctx *ctx,
 	/* HAL_HVD_EX_GetData(GET_VUI_DISP_INFO) returns a code-base offset.
 	 * Bit 29 denotes VPU internal memory, not a host DRAM pointer.
 	 */
-	if (!off || (off & BIT(29)) || off > d->pool_size - SHM_VUI_SIZE)
+	if (!off || (off & BIT(29)))
 		return;
 	rmb();
-	vui = d->pool_va + off;
-	if (!READ_ONCE(vui[8]))
+	vui = vdec_pool_read_va(d, off, SHM_VUI_SIZE);
+	if (!vui || !READ_ONCE(vui[8]))
 		return;
 	if (READ_ONCE(vui[11])) {
 		vdec_fill_colorimetry(pix, READ_ONCE(vui[12]), height);
@@ -1909,10 +2150,12 @@ static int vdec_get_hdr_ctrl(struct v4l2_ctrl *ctrl)
 	if (!ctx->hw_started || ctx->out_fmt->is_mvd)
 		goto out;
 	off = READ_ONCE(*(u32 *)(shm + field));
-	if (!off || off > d->pool_size - size)
+	if (!off)
 		goto out;
 	rmb();
-	data = d->pool_va + off;
+	data = vdec_pool_read_va(d, off, size);
+	if (!data)
+		goto out;
 	if (ctrl->id == V4L2_CID_COLORIMETRY_HDR10_MASTERING_DISPLAY) {
 		struct v4l2_ctrl_hdr10_mastering_display *hdr =
 			ctrl->p_new.p_hdr10_mastering;
@@ -1975,29 +2218,65 @@ static void vdec_update_cap_fmt(struct mso9385_vdec_ctx *ctx,
 /*
  * Merge EVD 8-bit MSB tiles (32x16) with the 2-bit LSB plane (128x64 tiles,
  * 32 bytes per tile row, pixel n at bits [2n+1:2n]) into linear P010.
+ * Load in 32-byte chunks to avoid narrow reads and improve cache locality.
  */
 static void evd_untile_p010_plane(const u8 *src8, const u8 *src2, u16 *dst,
 				  u32 width, u32 rows, u32 pitch, u32 pitch2,
 				  u32 dst_stride)
 {
-	u32 y, x, i;
+	u32 tiles_x8 = DIV_ROUND_UP(width, 32);
+	u32 ty, tx, r, i;
 
-	for (y = 0; y < rows; y++) {
-		const u8 *row8 = src8 + (size_t)(y / 16) * pitch * 16 + (y % 16) * 32;
-		const u8 *row2 = src2 + (size_t)(y / EVD_2BIT_TILE_H) * pitch2 * EVD_2BIT_TILE_H +
-				 (y % EVD_2BIT_TILE_H) * (EVD_2BIT_TILE_W / 4);
-		u16 *out = (u16 *)((u8 *)dst + (size_t)y * dst_stride);
+	for (ty = 0; ty < DIV_ROUND_UP(rows, 16); ty++) {
+		u32 y_base = ty * 16;
+		u32 tile_rows = min(16U, rows - y_base);
+		const u8 *row8_base = src8 + (size_t)ty * pitch * 16;
 
-		for (x = 0; x < width; x += 4) {
-			const u8 *p8 = row8 + (size_t)(x / 32) * 512 + (x % 32);
-			u8 lsb = row2[(size_t)(x / EVD_2BIT_TILE_W) *
-				      (EVD_2BIT_TILE_W / 4 * EVD_2BIT_TILE_H) +
-				      (x % EVD_2BIT_TILE_W) / 4];
-			u32 n = min(4U, width - x);
+		for (tx = 0; tx < tiles_x8; tx++) {
+			u32 x_base = tx * 32;
+			u32 copy_w = min(32U, width - x_base);
+			const u8 *tile8 = row8_base + (size_t)tx * 512;
+			u32 tx2 = x_base / EVD_2BIT_TILE_W;
+			u32 x2_byte_off = (x_base % EVD_2BIT_TILE_W) / 4;
+			const u8 *t2_base = src2 + (size_t)tx2 *
+					    (EVD_2BIT_TILE_W / 4 * EVD_2BIT_TILE_H) +
+					    x2_byte_off;
 
-			for (i = 0; i < n; i++)
-				out[x + i] = (((u16)p8[i] << 2) |
-					      ((lsb >> (2 * i)) & 3)) << 6;
+			for (r = 0; r < tile_rows; r++) {
+				u32 y = y_base + r;
+				u32 ty2 = y / EVD_2BIT_TILE_H;
+				u32 r2 = y % EVD_2BIT_TILE_H;
+				const u8 *p8 = tile8 + r * 32;
+				const u8 *p2 = t2_base +
+					       (size_t)ty2 * pitch2 * EVD_2BIT_TILE_H +
+					       r2 * (EVD_2BIT_TILE_W / 4);
+				u16 *out = (u16 *)((u8 *)dst + (size_t)y * dst_stride) + x_base;
+				u16 row[32];
+
+				if (likely(copy_w == 32)) {
+					for (i = 0; i < 32; i += 4) {
+						u32 m = get_unaligned_le32(p8 + i);
+						u8 lsb = p2[i >> 2];
+
+						row[i + 0] = (((u16)(m & 0xff) << 2) |
+							      (lsb & 3)) << 6;
+						row[i + 1] = (((u16)((m >> 8) & 0xff) << 2) |
+							      ((lsb >> 2) & 3)) << 6;
+						row[i + 2] = (((u16)((m >> 16) & 0xff) << 2) |
+							      ((lsb >> 4) & 3)) << 6;
+						row[i + 3] = (((u16)((m >> 24) & 0xff) << 2) |
+							      (lsb >> 6)) << 6;
+					}
+					memcpy(out, row, 64);
+				} else {
+					for (i = 0; i < copy_w; i++) {
+						u8 lsb = (p2[i >> 2] >> ((i & 3) * 2)) & 3;
+
+						row[i] = (((u16)p8[i] << 2) | lsb) << 6;
+					}
+					memcpy(out, row, copy_w * sizeof(u16));
+				}
+			}
 		}
 	}
 }
@@ -2070,7 +2349,7 @@ static void mvd_push_slq_packet(struct mso9385_vdec_ctx *ctx,
 	*(u32 *)(pts_ent + 4) = 0;
 	*(u32 *)(pts_ent + 8) = lower_32_bits(ts_ns);
 	*(u32 *)(pts_ent + 12) = upper_32_bits(ts_ns);
-	*(u32 *)(pts_ent + 16) = 0xffffffff;
+	*(u32 *)(pts_ent + 16) = (u32)div_u64(ts_ns, NSEC_PER_MSEC) * 90;
 	ctx->mvd_byte_cnt += pkt_len;
 
 	es_start = (d->es_miu + es_off) & 0x7fffffff;
@@ -2131,6 +2410,41 @@ static bool mvd_es_space_available(struct mso9385_vdec_ctx *ctx,
 	return false;
 }
 
+static void vdec_begin_drain(struct mso9385_vdec_ctx *ctx)
+{
+	if (!ctx->draining) {
+		ctx->draining = true;
+		ctx->drain_jiffies = jiffies;
+		ctx->last_harvest_jiffies = jiffies;
+	}
+}
+
+static void vdec_send_eos(struct mso9385_vdec_ctx *ctx)
+{
+	static const struct v4l2_event eos_ev = {
+		.type = V4L2_EVENT_EOS,
+	};
+
+	if (ctx->eos_sent)
+		return;
+
+	if (ctx->cap_streaming) {
+		struct vb2_v4l2_buffer *dst_vbuf =
+			v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+
+		if (dst_vbuf) {
+			vb2_set_plane_payload(&dst_vbuf->vb2_buf, 0, 0);
+			dst_vbuf->flags |= V4L2_BUF_FLAG_LAST;
+			dst_vbuf->sequence = ctx->cap_seq++;
+			v4l2_m2m_buf_done(dst_vbuf, VB2_BUF_STATE_DONE);
+		}
+	}
+	v4l2_event_queue_fh(&ctx->fh, &eos_ev);
+	ctx->draining = false;
+	ctx->drc_pending = false;
+	ctx->eos_sent = true;
+}
+
 static bool vdec_feed_output_mvd(struct mso9385_vdec_ctx *ctx)
 {
 	struct mso9385_vdec_dev *d = ctx->dev;
@@ -2157,7 +2471,7 @@ static bool vdec_feed_output_mvd(struct mso9385_vdec_ctx *ctx)
 		if (payload == 0) {
 			src_vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 			v4l2_m2m_buf_done(src_vbuf, VB2_BUF_STATE_DONE);
-			ctx->draining = true;
+			vdec_begin_drain(ctx);
 			fed_any = true;
 			continue;
 		}
@@ -2287,7 +2601,7 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 			/* Empty buffer signals stream end / drain */
 			src_vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
 			v4l2_m2m_buf_done(src_vbuf, VB2_BUF_STATE_DONE);
-			ctx->draining = true;
+			vdec_begin_drain(ctx);
 			fed_any = true;
 			continue;
 		}
@@ -2300,6 +2614,15 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 			break;
 
 		req_len = payload;
+		if (ALIGN(req_len, 16) >= VDEC_ES_SIZE - 4096) {
+			src_vbuf = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+			dev_warn_ratelimited(d->dev,
+					     "dropping oversized ES buffer (%lu bytes)\n",
+					     payload);
+			v4l2_m2m_buf_done(src_vbuf, VB2_BUF_STATE_ERROR);
+			fed_any = true;
+			continue;
+		}
 		if (!vdec_es_space_available(ctx, head, tail, &es_off, req_len))
 			break;
 
@@ -2339,15 +2662,21 @@ static bool vdec_feed_output(struct mso9385_vdec_ctx *ctx)
 			wmb();
 			mstar_flush_miu_pipe();
 			ctx->out_seq++;
+			v4l2_m2m_buf_done(src_vbuf, VB2_BUF_STATE_DONE);
+		} else {
+			v4l2_m2m_buf_done(src_vbuf, VB2_BUF_STATE_ERROR);
 		}
 
-		v4l2_m2m_buf_done(src_vbuf, VB2_BUF_STATE_DONE);
 		fed_any = true;
 	}
 
 	if (ctx->draining && !ctx->data_end_sent &&
 	    !v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx)) {
-		vdec_send_cmd_dram(d, HVD_CMD_DATA_END, 1, ctx->task);
+		int ret = vdec_send_cmd_dram(d, HVD_CMD_DATA_END, 1, ctx->task);
+
+		if (ret)
+			dev_warn_ratelimited(d->dev,
+					     "HVD_CMD_DATA_END failed: %d\n", ret);
 		ctx->data_end_sent = true;
 		ctx->idle_polls = 0;
 		fed_any = true;
@@ -2369,6 +2698,8 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 		enum v4l2_field field;
 		u32 dst_stride, dst_size, need_size;
 		struct vb2_v4l2_buffer *dst_vbuf;
+		enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
+		bool tiled = ctx->cap_fmt->fourcc == V4L2_PIX_FMT_NV12_16L32;
 		u8 *e, *dst_va;
 
 		rmb();
@@ -2380,7 +2711,7 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 		e = dq + rd * MVD_DISPQ_ENTRY_SZ;
 		luma_miu = READ_ONCE(*(u32 *)(e + 0x78)) << 3;
 		chroma_miu = READ_ONCE(*(u32 *)(e + 0x7c)) << 3;
-		id_l = READ_ONCE(*(u32 *)(e + 0x80));
+		id_l = READ_ONCE(*(u32 *)(e + 0x84));
 		id_h = READ_ONCE(*(u32 *)(e + 0x88));
 		pitch = READ_ONCE(*(u16 *)(e + 0x8c));
 		raw_w = READ_ONCE(*(u16 *)(e + 0x8e));
@@ -2441,7 +2772,8 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 
 		dst_stride = ctx->cap_pix.plane_fmt[0].bytesperline;
 		dst_size = vb2_plane_size(&dst_vbuf->vb2_buf, 0);
-		need_size = dst_stride * height * 3 / 2;
+		need_size = tiled ? ctx->cap_pix.plane_fmt[0].sizeimage :
+				    dst_stride * height * 3 / 2;
 		if (dst_size < need_size) {
 			ctx->drc_pending = true;
 			break;
@@ -2452,23 +2784,47 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 
 		{
 			u64 y_need = (u64)pitch * ALIGN(height, 32);
-			u64 uv_need = (u64)pitch * ALIGN(height / 2, 32);
+			u64 uv_need = (u64)pitch * ALIGN(DIV_ROUND_UP(height, 2), 32);
+			dma_addr_t dst_miu = vb2_dma_contig_plane_dma_addr(&dst_vbuf->vb2_buf, 0);
 
-			if (dst_va &&
+			if (dst_va && (!tiled || (pitch >= dst_stride && IS_ALIGNED(pitch, 16))) &&
 			    luma_miu >= d->fb_miu &&
 			    chroma_miu >= d->fb_miu &&
 			    (u64)(luma_miu - d->fw_miu) + y_need <= d->pool_size &&
 			    (u64)(chroma_miu - d->fw_miu) + uv_need <= d->pool_size) {
-				const u8 *src_y = (const u8 *)d->pool_va + (luma_miu - d->fw_miu);
-				const u8 *src_uv = (const u8 *)d->pool_va + (chroma_miu - d->fw_miu);
+				if (tiled) {
+					bool bdma_ok = false;
 
-				if (ctx->cap_fmt->fourcc == V4L2_PIX_FMT_NV12_16L32) {
-					if (y_need + uv_need <= dst_size) {
-						memcpy(dst_va, src_y, y_need);
-						memcpy(dst_va + y_need, src_uv, uv_need);
-						need_size = y_need + uv_need;
+					if (d->bdma_base && dst_miu < SZ_2G &&
+					    need_size <= SZ_2G - dst_miu) {
+						u32 y_dst_sz = dst_stride * ALIGN(height, 32);
+
+						mutex_unlock(&d->dev_mutex);
+						mutex_lock(&d->bdma_mutex);
+						if (!vdec_bdma_copy_2d(d, luma_miu, (u32)dst_miu,
+								       dst_stride * 32, pitch * 32,
+								       DIV_ROUND_UP(height, 32)) &&
+						    !vdec_bdma_copy_2d(d, chroma_miu,
+								       (u32)dst_miu + y_dst_sz,
+								       dst_stride * 32, pitch * 32,
+								       DIV_ROUND_UP(DIV_ROUND_UP(height, 2), 32)))
+							bdma_ok = true;
+						mutex_unlock(&d->bdma_mutex);
+						mutex_lock(&d->dev_mutex);
+						if (!ctx->cap_streaming)
+							state = VB2_BUF_STATE_ERROR;
+					}
+					if (!bdma_ok && state == VB2_BUF_STATE_DONE) {
+						const u8 *src_y = vdec_fb_read_ptr(d, luma_miu, y_need);
+						const u8 *src_uv = vdec_fb_read_ptr(d, chroma_miu, uv_need);
+
+						vdec_copy_nt32(dst_va, src_y, src_uv, height,
+							       dst_stride, pitch);
 					}
 				} else {
+					const u8 *src_y = vdec_fb_read_ptr(d, luma_miu, y_need);
+					const u8 *src_uv = vdec_fb_read_ptr(d, chroma_miu, uv_need);
+
 					untile_nv12_16x32(src_y, src_uv,
 							  dst_va,
 							  dst_va + (size_t)dst_stride * height,
@@ -2477,8 +2833,9 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 				}
 			} else {
 				dev_warn_ratelimited(d->dev,
-						     "MVD DPB frame out of bounds: luma=%#x chroma=%#x pitch=%u %ux%u\n",
+						     "Invalid MVD DPB layout: luma=%#x chroma=%#x pitch=%u %ux%u\n",
 						     luma_miu, chroma_miu, pitch, raw_w, height);
+				state = VB2_BUF_STATE_ERROR;
 			}
 		}
 
@@ -2496,11 +2853,15 @@ static bool vdec_harvest_capture_mvd(struct mso9385_vdec_ctx *ctx)
 		dst_vbuf->vb2_buf.timestamp = ((u64)id_h << 32) | id_l;
 		dst_vbuf->sequence = ctx->cap_seq++;
 		dst_vbuf->field = field;
-		vb2_set_plane_payload(&dst_vbuf->vb2_buf, 0, need_size);
-		v4l2_m2m_buf_done(dst_vbuf, VB2_BUF_STATE_DONE);
+		vb2_set_plane_payload(&dst_vbuf->vb2_buf, 0,
+				      state == VB2_BUF_STATE_DONE ? need_size : 0);
+		v4l2_m2m_buf_done(dst_vbuf, state);
 
 		harvested = true;
 		ctx->idle_polls = 0;
+		ctx->last_harvest_jiffies = jiffies;
+		/* Keep the ES ring topped up so EVD/HVD decodes in parallel with BDMA. */
+		vdec_feed_output(ctx);
 	}
 
 	return harvested;
@@ -2530,6 +2891,7 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 		u8 *dst_va;
 		u32 dst_stride, dst_size, need_size;
 		enum vb2_buffer_state state = VB2_BUF_STATE_DONE;
+		bool tiled;
 
 		rmb();
 		fstatus = READ_ONCE(*(u32 *)(f + 36));
@@ -2555,11 +2917,17 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 			pitch2 = READ_ONCE(*(u16 *)(f + DQ_PITCH_2BIT));
 		}
 		want_fmt = ctx->cap_fmt;
-		if (depth == 10 && p010_output && !ctx->p010_declined &&
-		    want_fmt->fourcc == V4L2_PIX_FMT_NV12)
-			want_fmt = &vdec_cap_fmts[VDEC_CAP_P010];
-		else if (depth == 8 && want_fmt->fourcc == V4L2_PIX_FMT_P010)
-			want_fmt = &vdec_cap_fmts[VDEC_CAP_NV12];
+		if (depth == 10 && !ctx->p010_declined) {
+			if (p010_output && want_fmt->fourcc == V4L2_PIX_FMT_NV12)
+				want_fmt = &vdec_cap_fmts[VDEC_CAP_P010];
+			else if (want_fmt->fourcc == V4L2_PIX_FMT_NV12_32L16)
+				want_fmt = &vdec_cap_fmts[VDEC_CAP_P010_32L16];
+		} else if (depth == 8) {
+			if (want_fmt->fourcc == V4L2_PIX_FMT_P010)
+				want_fmt = &vdec_cap_fmts[VDEC_CAP_NV12];
+			else if (want_fmt->fourcc == V4L2_PIX_FMT_P010_32L16)
+				want_fmt = &vdec_cap_fmts[VDEC_CAP_NV12_32L16];
+		}
 
 		/* Read display crop if firmware populated HVD_Disp_Info */
 		disp_w = width;
@@ -2581,8 +2949,8 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 		}
 
 		if (!width || !height || width > VDEC_MAX_WIDTH ||
-		    height > VDEC_MAX_HEIGHT) {
-			/* Discard invalid frame slot cleanly */
+		    height > VDEC_MAX_HEIGHT || !luma_miu || !chroma_miu) {
+			/* Discard invalid or uninitialized frame slot cleanly */
 			WRITE_ONCE(*(u32 *)(f + 36), 2);
 			wmb();
 			mstar_flush_miu_pipe();
@@ -2637,9 +3005,11 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 		if (!dst_vbuf)
 			break;
 
+		tiled = vdec_fourcc_is_tiled(ctx->cap_fmt->fourcc);
 		dst_stride = ctx->cap_pix.plane_fmt[0].bytesperline;
 		dst_size = vb2_plane_size(&dst_vbuf->vb2_buf, 0);
-		need_size = dst_stride * height * 3 / 2;
+		need_size = tiled ? ctx->cap_pix.plane_fmt[0].sizeimage :
+				    dst_stride * height * 3 / 2;
 		if (dst_size < need_size) {
 			/* Wait for userspace to reallocate larger CAPTURE bufs */
 			ctx->drc_pending = true;
@@ -2651,25 +3021,141 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 
 		/* Validate DPB pointers stay within internal pool */
 		{
+			u32 fourcc = ctx->cap_fmt->fourcc;
 			u32 tile_h = ctx->out_fmt->is_evd ? 16 : 32;
+			u32 tile_w = ctx->out_fmt->is_evd ? 32 : 16;
+			u32 min_pitch = (fourcc == V4L2_PIX_FMT_P010_32L16) ?
+					(dst_stride >> 1) : dst_stride;
 			u64 y_need = (u64)pitch * ALIGN(height, tile_h);
-			u64 uv_need = (u64)pitch * ALIGN(height / 2, tile_h);
+			u64 uv_need = (u64)pitch * ALIGN(DIV_ROUND_UP(height, 2), tile_h);
+			dma_addr_t dst_miu = vb2_dma_contig_plane_dma_addr(&dst_vbuf->vb2_buf, 0);
+			bool can_bdma = d->bdma_base && dst_miu < SZ_2G &&
+					need_size <= SZ_2G - dst_miu;
 
-			if (dst_va &&
+			if (dst_va && (!tiled || (pitch >= min_pitch && IS_ALIGNED(pitch, tile_w))) &&
 			    luma_miu >= ctx->fb_miu &&
 			    chroma_miu >= ctx->fb_miu &&
 			    (u64)(luma_miu - ctx->fb_miu) + y_need <= ctx->fb_size &&
 			    (u64)(chroma_miu - ctx->fb_miu) + uv_need <= ctx->fb_size) {
-				const u8 *src_y = (const u8 *)d->pool_va + (luma_miu - d->fw_miu);
-				const u8 *src_uv = (const u8 *)d->pool_va + (chroma_miu - d->fw_miu);
+				if (fourcc == V4L2_PIX_FMT_NV12_16L32) {
+					bool bdma_ok = false;
 
-				if (ctx->cap_fmt->fourcc == V4L2_PIX_FMT_NV12_16L32) {
-					if (y_need + uv_need <= dst_size) {
-						memcpy(dst_va, src_y, y_need);
-						memcpy(dst_va + y_need, src_uv, uv_need);
-						need_size = y_need + uv_need;
+					if (can_bdma) {
+						u32 y_dst_sz = dst_stride * ALIGN(height, 32);
+
+						mutex_unlock(&d->dev_mutex);
+						mutex_lock(&d->bdma_mutex);
+						if (!vdec_bdma_copy_2d(d, luma_miu, (u32)dst_miu,
+								       dst_stride * 32, pitch * 32,
+								       DIV_ROUND_UP(height, 32)) &&
+						    !vdec_bdma_copy_2d(d, chroma_miu,
+								       (u32)dst_miu + y_dst_sz,
+								       dst_stride * 32, pitch * 32,
+								       DIV_ROUND_UP(DIV_ROUND_UP(height, 2), 32)))
+							bdma_ok = true;
+						mutex_unlock(&d->bdma_mutex);
+						mutex_lock(&d->dev_mutex);
+						if (!ctx->cap_streaming)
+							state = VB2_BUF_STATE_ERROR;
 					}
-				} else if (ctx->cap_fmt->fourcc == V4L2_PIX_FMT_P010) {
+					if (!bdma_ok && state == VB2_BUF_STATE_DONE) {
+						const u8 *src_y = vdec_fb_read_ptr(d, luma_miu, y_need);
+						const u8 *src_uv = vdec_fb_read_ptr(d, chroma_miu, uv_need);
+
+						vdec_copy_nt32(dst_va, src_y, src_uv, height,
+							       dst_stride, pitch);
+					}
+				} else if (fourcc == V4L2_PIX_FMT_NV12_32L16) {
+					u32 y_rows = DIV_ROUND_UP(height, 16);
+					u32 uv_rows = DIV_ROUND_UP(DIV_ROUND_UP(height, 2), 16);
+					u32 y_dst_sz = dst_stride * ALIGN(height, 16);
+					bool bdma_ok = false;
+
+					if (can_bdma) {
+						mutex_unlock(&d->dev_mutex);
+						mutex_lock(&d->bdma_mutex);
+						if (!vdec_bdma_copy_2d(d, luma_miu, (u32)dst_miu,
+								       dst_stride * 16, pitch * 16, y_rows) &&
+						    !vdec_bdma_copy_2d(d, chroma_miu, (u32)dst_miu + y_dst_sz,
+								       dst_stride * 16, pitch * 16, uv_rows))
+							bdma_ok = true;
+						mutex_unlock(&d->bdma_mutex);
+						mutex_lock(&d->dev_mutex);
+						if (!ctx->cap_streaming)
+							state = VB2_BUF_STATE_ERROR;
+					}
+					if (!bdma_ok && state == VB2_BUF_STATE_DONE) {
+						const u8 *src_y = vdec_fb_read_ptr(d, luma_miu, y_need);
+						const u8 *src_uv = vdec_fb_read_ptr(d, chroma_miu, uv_need);
+
+						vdec_copy_tiled_cpu(dst_va, src_y, y_rows,
+								    dst_stride * 16, pitch * 16);
+						vdec_copy_tiled_cpu(dst_va + y_dst_sz, src_uv, uv_rows,
+								    dst_stride * 16, pitch * 16);
+					}
+				} else if (fourcc == V4L2_PIX_FMT_P010_32L16) {
+					u32 ms, ls, ym, yl, uvm, uvl;
+					u64 y2_need = (u64)pitch2 * ALIGN(height, EVD_2BIT_TILE_H);
+					u64 uv2_need = (u64)pitch2 * ALIGN(height / 2, EVD_2BIT_TILE_H);
+
+					vdec_p010_32l16_layout(width, height, &ms, &ls,
+							       &ym, &yl, &uvm, &uvl);
+					if (depth != 10 || pitch < ms || pitch2 < ls ||
+					    luma2_miu < ctx->fb_miu || chroma2_miu < ctx->fb_miu ||
+					    (u64)(luma2_miu - ctx->fb_miu) + y2_need > ctx->fb_size ||
+					    (u64)(chroma2_miu - ctx->fb_miu) + uv2_need > ctx->fb_size) {
+						state = VB2_BUF_STATE_ERROR;
+					} else {
+						u32 y_rows = DIV_ROUND_UP(height, 16);
+						u32 uv_rows = DIV_ROUND_UP(height / 2, 16);
+						u32 y2_rows = DIV_ROUND_UP(height, EVD_2BIT_TILE_H);
+						u32 uv2_rows = DIV_ROUND_UP(height / 2, EVD_2BIT_TILE_H);
+						bool bdma_ok = false;
+
+						if (can_bdma) {
+							mutex_unlock(&d->dev_mutex);
+							mutex_lock(&d->bdma_mutex);
+							if (!vdec_bdma_copy_2d(d, luma_miu, (u32)dst_miu,
+									       ms * 16, pitch * 16, y_rows) &&
+							    !vdec_bdma_copy_2d(d, luma2_miu, (u32)dst_miu + ym,
+									       ls * EVD_2BIT_TILE_H,
+									       pitch2 * EVD_2BIT_TILE_H,
+									       y2_rows) &&
+							    !vdec_bdma_copy_2d(d, chroma_miu,
+									       (u32)dst_miu + ym + yl,
+									       ms * 16, pitch * 16, uv_rows) &&
+							    !vdec_bdma_copy_2d(d, chroma2_miu,
+									       (u32)dst_miu + ym + yl + uvm,
+									       ls * EVD_2BIT_TILE_H,
+									       pitch2 * EVD_2BIT_TILE_H,
+									       uv2_rows))
+								bdma_ok = true;
+							mutex_unlock(&d->bdma_mutex);
+							mutex_lock(&d->dev_mutex);
+							if (!ctx->cap_streaming)
+								state = VB2_BUF_STATE_ERROR;
+						}
+						if (!bdma_ok && state == VB2_BUF_STATE_DONE) {
+							const u8 *src_y = vdec_fb_read_ptr(d, luma_miu, y_need);
+							const u8 *src_uv = vdec_fb_read_ptr(d, chroma_miu, uv_need);
+							const u8 *y2 = vdec_fb_read_ptr(d, luma2_miu, y2_need);
+							const u8 *uv2 = vdec_fb_read_ptr(d, chroma2_miu, uv2_need);
+
+							vdec_copy_tiled_cpu(dst_va, src_y, y_rows,
+									    ms * 16, pitch * 16);
+							vdec_copy_tiled_cpu(dst_va + ym, y2, y2_rows,
+									    ls * EVD_2BIT_TILE_H,
+									    pitch2 * EVD_2BIT_TILE_H);
+							vdec_copy_tiled_cpu(dst_va + ym + yl, src_uv, uv_rows,
+									    ms * 16, pitch * 16);
+							vdec_copy_tiled_cpu(dst_va + ym + yl + uvm, uv2, uv2_rows,
+									    ls * EVD_2BIT_TILE_H,
+									    pitch2 * EVD_2BIT_TILE_H);
+						}
+					}
+				} else if (fourcc == V4L2_PIX_FMT_P010) {
+					const u8 *src_y = vdec_fb_read_ptr(d, luma_miu, y_need);
+					const u8 *src_uv = vdec_fb_read_ptr(d, chroma_miu, uv_need);
 					u64 y2_need = (u64)pitch2 * ALIGN(height, EVD_2BIT_TILE_H);
 					u64 uv2_need = (u64)pitch2 * ALIGN(height / 2, EVD_2BIT_TILE_H);
 
@@ -2680,8 +3166,8 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 					    (u64)(chroma2_miu - ctx->fb_miu) + uv2_need > ctx->fb_size) {
 						state = VB2_BUF_STATE_ERROR;
 					} else {
-						const u8 *y2 = (const u8 *)d->pool_va + (luma2_miu - d->fw_miu);
-						const u8 *uv2 = (const u8 *)d->pool_va + (chroma2_miu - d->fw_miu);
+						const u8 *y2 = vdec_fb_read_ptr(d, luma2_miu, y2_need);
+						const u8 *uv2 = vdec_fb_read_ptr(d, chroma2_miu, uv2_need);
 
 						evd_untile_p010_plane(src_y, y2, (u16 *)dst_va,
 								      width, height, pitch, pitch2,
@@ -2692,12 +3178,18 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 								      dst_stride);
 					}
 				} else if (ctx->out_fmt->is_evd) {
+					const u8 *src_y = vdec_fb_read_ptr(d, luma_miu, y_need);
+					const u8 *src_uv = vdec_fb_read_ptr(d, chroma_miu, uv_need);
+
 					untile_nv12_32x16(src_y, src_uv,
 							  dst_va,
 							  dst_va + (size_t)dst_stride * height,
 							  width, height,
 							  pitch, dst_stride);
 				} else {
+					const u8 *src_y = vdec_fb_read_ptr(d, luma_miu, y_need);
+					const u8 *src_uv = vdec_fb_read_ptr(d, chroma_miu, uv_need);
+
 					untile_nv12_16x32(src_y, src_uv,
 							  dst_va,
 							  dst_va + (size_t)dst_stride * height,
@@ -2706,7 +3198,7 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 				}
 			} else {
 				dev_warn_ratelimited(d->dev,
-						     "DPB frame out of bounds: luma=%#x chroma=%#x pitch=%u %ux%u\n",
+						     "Invalid DPB layout: luma=%#x chroma=%#x pitch=%u %ux%u\n",
 						     luma_miu, chroma_miu, pitch, width, height);
 				state = VB2_BUF_STATE_ERROR;
 			}
@@ -2735,6 +3227,9 @@ static bool vdec_harvest_capture(struct mso9385_vdec_ctx *ctx)
 
 		harvested = true;
 		ctx->idle_polls = 0;
+		ctx->last_harvest_jiffies = jiffies;
+		/* Keep the ES ring topped up so EVD/HVD decodes in parallel with BDMA. */
+		vdec_feed_output(ctx);
 	}
 
 	return harvested;
@@ -2745,10 +3240,24 @@ static void vdec_check_eos(struct mso9385_vdec_ctx *ctx)
 	struct mso9385_vdec_dev *d = ctx->dev;
 	u8 *fw_buf = d->pool_va + VDEC_FW_OFF;
 	u8 *shm = d->pool_va + vdec_shm_off(ctx->task);
+	unsigned long ref_j;
 
-	if (!ctx->draining || !ctx->data_end_sent || ctx->eos_sent ||
-	    ctx->drc_pending || !ctx->cap_streaming)
+	if (!ctx->draining || !ctx->data_end_sent || ctx->eos_sent)
 		return;
+
+	/*
+	 * If CAPTURE is not streaming (e.g. client drained before starting
+	 * CAPTURE on an early stream-change), wait briefly if a SOURCE_CHANGE
+	 * is pending so the client can reconfigure, then emit EOS so poll()
+	 * never deadlocks.
+	 */
+	if (!ctx->cap_streaming) {
+		unsigned long wait_ms = ctx->drc_pending ? 250 : 100;
+
+		if (time_after(jiffies, ctx->drain_jiffies + msecs_to_jiffies(wait_ms)))
+			vdec_send_eos(ctx);
+		return;
+	}
 
 	rmb();
 	if (ctx->out_fmt->is_mvd) {
@@ -2773,26 +3282,17 @@ static void vdec_check_eos(struct mso9385_vdec_ctx *ctx)
 			ctx->idle_polls = 0;
 	}
 
-	/* Wait ~40ms of idle state after DataEnd so final B-frames flush */
-	if (ctx->idle_polls >= 20) {
-		struct vb2_v4l2_buffer *dst_vbuf;
-		static const struct v4l2_event eos_ev = {
-			.type = V4L2_EVENT_EOS,
-		};
+	ref_j = time_after(ctx->last_harvest_jiffies, ctx->drain_jiffies) ?
+		ctx->last_harvest_jiffies : ctx->drain_jiffies;
 
-		if (ctx->cap_streaming) {
-			dst_vbuf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
-			if (dst_vbuf) {
-				vb2_set_plane_payload(&dst_vbuf->vb2_buf, 0, 0);
-				dst_vbuf->flags |= V4L2_BUF_FLAG_LAST;
-				dst_vbuf->sequence = ctx->cap_seq++;
-				v4l2_m2m_buf_done(dst_vbuf, VB2_BUF_STATE_DONE);
-			}
-		}
-		v4l2_event_queue_fh(&ctx->fh, &eos_ev);
-		ctx->draining = false;
-		ctx->eos_sent = true;
-	}
+	/*
+	 * Wait ~40ms of idle state after DataEnd so final B-frames flush,
+	 * or force EOS after 500ms without new frames so a truncated GOP or
+	 * unresolved DRC during drain cannot stall userspace indefinitely.
+	 */
+	if ((!ctx->drc_pending && ctx->idle_polls >= 20) ||
+	    time_after(jiffies, ref_j + msecs_to_jiffies(500)))
+		vdec_send_eos(ctx);
 }
 
 static void vdec_worker(struct work_struct *work)
@@ -2811,12 +3311,13 @@ static void vdec_worker(struct work_struct *work)
 
 	active = vdec_feed_output(ctx);
 	active |= vdec_harvest_capture(ctx);
+	if (active)
+		vdec_feed_output(ctx);
 	vdec_check_eos(ctx);
 
 	if ((ctx->out_streaming || ctx->cap_streaming) && !ctx->eos_sent) {
-		unsigned long delay = active ? usecs_to_jiffies(1000) :
-					       usecs_to_jiffies(2000);
-		queue_delayed_work(d->wq, &ctx->worker, max(delay, 1UL));
+		unsigned long delay = active ? 0 : max(usecs_to_jiffies(2000), 1UL);
+		queue_delayed_work(d->wq, &ctx->worker, delay);
 	}
 	mutex_unlock(&d->dev_mutex);
 }
@@ -2825,9 +3326,23 @@ static irqreturn_t vdec_irq_handler(int irq, void *priv)
 {
 	struct mso9385_vdec_dev *d = priv;
 	void __iomem *base = (irq == d->evd_irq) ? d->evd_base : d->hvd_base;
+	unsigned long flags;
+	unsigned int i;
 
 	/* Read & clear interrupt status */
 	core_r16(base, CORE_REG_ISR_STAT);
+
+	spin_lock_irqsave(&d->tasks_lock, flags);
+	for (i = 0; i < VDEC_MAX_TASKS; i++) {
+		struct mso9385_vdec_ctx *ctx = d->tasks[i];
+
+		if (ctx && READ_ONCE(ctx->hw_started) &&
+		    (READ_ONCE(ctx->out_streaming) ||
+		     READ_ONCE(ctx->cap_streaming)) &&
+		    !READ_ONCE(ctx->eos_sent))
+			mod_delayed_work(d->wq, &ctx->worker, 0);
+	}
+	spin_unlock_irqrestore(&d->tasks_lock, flags);
 
 	return IRQ_HANDLED;
 }
@@ -2857,26 +3372,49 @@ static int vdec_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 {
 	struct mso9385_vdec_ctx *ctx = vb2_get_drv_priv(vq);
 	struct v4l2_pix_format_mplane *pix;
+	u32 buf_size, alloc_stride;
+	unsigned int max_bufs;
 
-	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
+	if (V4L2_TYPE_IS_OUTPUT(vq->type))
 		pix = &ctx->out_pix;
-		if (*nbuffers < 2)
-			*nbuffers = 2;
-	} else {
+	else
 		pix = &ctx->cap_pix;
-		if (*nbuffers < VDEC_MIN_CAP_BUFS)
-			*nbuffers = VDEC_MIN_CAP_BUFS;
-	}
 
 	if (*nplanes) {
 		if (*nplanes != 1 || sizes[0] < pix->plane_fmt[0].sizeimage)
 			return -EINVAL;
+		buf_size = sizes[0];
 	} else {
 		*nplanes = 1;
-		sizes[0] = pix->plane_fmt[0].sizeimage;
+		buf_size = pix->plane_fmt[0].sizeimage;
+		sizes[0] = buf_size;
 	}
-	if (!V4L2_TYPE_IS_OUTPUT(vq->type))
-		ctx->cap_alloc_size = sizes[0];
+
+	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
+		if (*nbuffers < 2)
+			*nbuffers = 2;
+	} else {
+		size_t cma = ctx->dev->cma_size;
+
+		/*
+		 * Bound CAPTURE buffer count to fit inside the shared vdec_dma
+		 * CMA pool (accounting for 1 MiB CMA allocation alignment and
+		 * reserving headroom for sibling GE/NJPD/GPD clients) so 4K
+		 * clients requesting 16-20 buffers do not trigger CMA failures.
+		 */
+		if (cma > SZ_16M) {
+			size_t budget = cma - SZ_16M;
+
+			alloc_stride = ALIGN(max_t(u32, buf_size, SZ_1M), SZ_1M);
+			max_bufs = max_t(unsigned int, VDEC_MIN_CAP_BUFS,
+					 budget / alloc_stride);
+			*nbuffers = clamp_t(unsigned int, *nbuffers,
+					    VDEC_MIN_CAP_BUFS, max_bufs);
+		} else if (*nbuffers < VDEC_MIN_CAP_BUFS) {
+			*nbuffers = VDEC_MIN_CAP_BUFS;
+		}
+		ctx->cap_alloc_size = buf_size;
+	}
 	return 0;
 }
 
@@ -2970,7 +3508,13 @@ static int vdec_start_streaming(struct vb2_queue *vq, unsigned int count)
 				mutex_unlock(&d->hw_mutex);
 				goto err_ret;
 			}
-			d->tasks[ctx->task] = ctx;
+			{
+				unsigned long flags;
+
+				spin_lock_irqsave(&d->tasks_lock, flags);
+				d->tasks[ctx->task] = ctx;
+				spin_unlock_irqrestore(&d->tasks_lock, flags);
+			}
 			mutex_unlock(&d->hw_mutex);
 		}
 		ctx->out_streaming = true;
@@ -3004,6 +3548,11 @@ static void vdec_stop_streaming(struct vb2_queue *vq)
 		mutex_lock(&d->hw_mutex);
 		vdec_hw_stop(ctx);
 		mutex_unlock(&d->hw_mutex);
+
+		/* Drain any worker re-armed by an IRQ right before hw_stop. */
+		mutex_unlock(&d->dev_mutex);
+		cancel_delayed_work_sync(&ctx->worker);
+		mutex_lock(&d->dev_mutex);
 
 		ctx->draining = false;
 		ctx->data_end_sent = false;
@@ -3085,6 +3634,10 @@ static const struct mso9385_vdec_fmt *vdec_find_cap_fmt(
 		return &vdec_cap_fmts[VDEC_CAP_NV12_16L32];
 	if (fourcc == V4L2_PIX_FMT_P010 && ctx->out_fmt->is_evd)
 		return &vdec_cap_fmts[VDEC_CAP_P010];
+	if (fourcc == V4L2_PIX_FMT_NV12_32L16 && ctx->out_fmt->is_evd)
+		return &vdec_cap_fmts[VDEC_CAP_NV12_32L16];
+	if (fourcc == V4L2_PIX_FMT_P010_32L16 && ctx->out_fmt->is_evd)
+		return &vdec_cap_fmts[VDEC_CAP_P010_32L16];
 	return &vdec_cap_fmts[VDEC_CAP_NV12];
 }
 
@@ -3117,17 +3670,40 @@ static int vdec_enum_fmt_cap(struct file *file, void *priv,
 			     struct v4l2_fmtdesc *f)
 {
 	struct mso9385_vdec_ctx *ctx = file_to_ctx(file);
-	static const u8 evd_fmts[] = { VDEC_CAP_NV12, VDEC_CAP_P010 };
 	static const u8 hvd_fmts[] = { VDEC_CAP_NV12, VDEC_CAP_NV12_16L32 };
-	const u8 *list = ctx->out_fmt->is_evd ? evd_fmts : hvd_fmts;
+	static const u8 evd_8_fmts[] = {
+		VDEC_CAP_NV12, VDEC_CAP_P010,
+		VDEC_CAP_NV12_32L16, VDEC_CAP_P010_32L16,
+	};
+	static const u8 evd_10_nv12_fmts[] = {
+		VDEC_CAP_NV12, VDEC_CAP_P010,
+		VDEC_CAP_P010_32L16, VDEC_CAP_NV12_32L16,
+	};
+	static const u8 evd_10_p010_fmts[] = {
+		VDEC_CAP_P010, VDEC_CAP_NV12,
+		VDEC_CAP_P010_32L16, VDEC_CAP_NV12_32L16,
+	};
+	const u8 *list;
+	unsigned int count;
 
-	if (f->index >= 2)
+	if (!ctx->out_fmt->is_evd) {
+		list = hvd_fmts;
+		count = ARRAY_SIZE(hvd_fmts);
+	} else if (ctx->bit_depth == 10) {
+		list = p010_output ? evd_10_p010_fmts : evd_10_nv12_fmts;
+		count = ARRAY_SIZE(evd_10_nv12_fmts);
+	} else {
+		list = evd_8_fmts;
+		count = ARRAY_SIZE(evd_8_fmts);
+	}
+
+	if (f->index >= count)
 		return -EINVAL;
-	/* Offer P010 first once a 10-bit stream has been detected. */
-	if (ctx->out_fmt->is_evd && ctx->bit_depth == 10 && p010_output)
-		f->pixelformat = vdec_cap_fmts[list[1 - f->index]].fourcc;
-	else
-		f->pixelformat = vdec_cap_fmts[list[f->index]].fourcc;
+	f->pixelformat = vdec_cap_fmts[list[f->index]].fourcc;
+	if (f->pixelformat == V4L2_PIX_FMT_NV12_32L16)
+		strscpy(f->description, "Y/CbCr 4:2:0 (32x16 MStar Tiled)");
+	else if (f->pixelformat == V4L2_PIX_FMT_P010_32L16)
+		strscpy(f->description, "10-bit Y/CbCr 4:2:0 (32x16 MStar Tiled)");
 	return 0;
 }
 
@@ -3154,8 +3730,8 @@ static void vdec_fill_out_pix(struct v4l2_pix_format_mplane *pix, u32 fourcc)
 	pix->plane_fmt[0].bytesperline = 0;
 	if (pix->plane_fmt[0].sizeimage < SZ_1M)
 		pix->plane_fmt[0].sizeimage = SZ_2M;
-	else if (pix->plane_fmt[0].sizeimage > SZ_4M)
-		pix->plane_fmt[0].sizeimage = SZ_4M;
+	else if (pix->plane_fmt[0].sizeimage > VDEC_ES_SIZE - SZ_4K)
+		pix->plane_fmt[0].sizeimage = VDEC_ES_SIZE - SZ_4K;
 }
 
 static void vdec_fill_cap_pix(struct v4l2_pix_format_mplane *pix, u32 fourcc)
@@ -3245,7 +3821,9 @@ static int vdec_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 	ctx->cap_fmt = vdec_find_cap_fmt(ctx, f->fmt.pix_mp.pixelformat);
 	/* Client explicitly asked for 8-bit output of a 10-bit stream. */
 	if (ctx->src_parsed && ctx->bit_depth == 10)
-		ctx->p010_declined = ctx->cap_fmt->fourcc != V4L2_PIX_FMT_P010;
+		ctx->p010_declined =
+			ctx->cap_fmt->fourcc != V4L2_PIX_FMT_P010 &&
+			ctx->cap_fmt->fourcc != V4L2_PIX_FMT_P010_32L16;
 	vdec_fill_cap_pix(&f->fmt.pix_mp, ctx->cap_fmt->fourcc);
 	vdec_apply_stream_info(ctx, &f->fmt.pix_mp);
 	ctx->cap_pix = f->fmt.pix_mp;
@@ -3329,12 +3907,29 @@ static int vdec_decoder_cmd(struct file *file, void *priv,
 		return ret;
 
 	if (cmd->cmd == V4L2_DEC_CMD_STOP) {
-		ctx->draining = true;
-		if (ctx->hw_started)
+		if (!ctx->hw_started) {
+			vdec_send_eos(ctx);
+		} else {
+			vdec_begin_drain(ctx);
 			mod_delayed_work(ctx->dev->wq, &ctx->worker, 0);
+		}
 	} else if (cmd->cmd == V4L2_DEC_CMD_START) {
+		struct vb2_queue *cap_vq =
+			v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
+					V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+
+		if (ctx->hw_started && ctx->data_end_sent && !ctx->out_fmt->is_mvd) {
+			mutex_lock(&ctx->dev->hw_mutex);
+			vdec_send_cmd_dram(ctx->dev, HVD_CMD_DATA_END, 0, ctx->task);
+			vdec_send_cmd_dram(ctx->dev, HVD_CMD_PLAY, 0, ctx->task);
+			mutex_unlock(&ctx->dev->hw_mutex);
+		}
 		ctx->draining = false;
+		ctx->data_end_sent = false;
 		ctx->eos_sent = false;
+		ctx->idle_polls = 0;
+		if (cap_vq)
+			vb2_clear_last_buffer_dequeued(cap_vq);
 		if (ctx->hw_started)
 			mod_delayed_work(ctx->dev->wq, &ctx->worker, 0);
 	}
@@ -3527,6 +4122,8 @@ static int mso9385_vdec_probe(struct platform_device *pdev)
 	d->dev = dev;
 	mutex_init(&d->dev_mutex);
 	mutex_init(&d->hw_mutex);
+	mutex_init(&d->bdma_mutex);
+	spin_lock_init(&d->tasks_lock);
 
 	d->vpu_base = vdec_ioremap_byname(pdev, "vpu", true);
 	if (IS_ERR(d->vpu_base))
@@ -3565,11 +4162,26 @@ static int mso9385_vdec_probe(struct platform_device *pdev)
 	if (IS_ERR(d->evd_miu_base))
 		return PTR_ERR(d->evd_miu_base);
 
+	d->bdma_base = vdec_ioremap_byname(pdev, "bdma", false);
+	if (IS_ERR(d->bdma_base)) {
+		if (PTR_ERR(d->bdma_base) == -ENODEV)
+			d->bdma_base = devm_ioremap(dev, BDMA_REG_FALLBACK_PA,
+						    BDMA_REG_FALLBACK_SZ);
+		else
+			d->bdma_base = NULL;
+	}
+
 	/* Memory region 0: reusable CMA pool for V4L2 vb2 CAPTURE buffers */
 	ret = of_reserved_mem_device_init_by_idx(dev, dev->of_node, 0);
 	if (ret) {
 		dev_err(dev, "failed to init CMA memory-region[0]: %d\n", ret);
 		return ret;
+	}
+	mem_np = of_parse_phandle(dev->of_node, "memory-region", 0);
+	if (mem_np) {
+		if (!of_address_to_resource(mem_np, 0, &mem_res))
+			d->cma_size = resource_size(&mem_res);
+		of_node_put(mem_np);
 	}
 
 	/* Memory region 1: dedicated no-map pool for VPU FW + SHM + ES + DPB */
@@ -3598,7 +4210,7 @@ static int mso9385_vdec_probe(struct platform_device *pdev)
 	/* Ensure MIU0 write-protection does not block VPU/HVD/EVD */
 	mstar_miu_unprotect_range(d->pool_pa, d->pool_pa + d->pool_size);
 
-	d->pool_va = devm_memremap(dev, d->pool_pa, d->pool_size, MEMREMAP_WC);
+	d->pool_va = devm_memremap(dev, d->pool_pa, VDEC_FB_OFF, MEMREMAP_WC);
 	if (IS_ERR(d->pool_va)) {
 		ret = PTR_ERR(d->pool_va);
 		goto err_rmem;
@@ -3608,6 +4220,18 @@ static int mso9385_vdec_probe(struct platform_device *pdev)
 	d->es_miu = d->fw_miu + VDEC_ES_OFF;
 	d->fb_miu = d->fw_miu + VDEC_FB_OFF;
 	d->fb_size = d->pool_size - VDEC_FB_OFF;
+
+	/*
+	 * Map the DPB region write-back cached for fast CPU untiling. Keep it
+	 * disjoint from the WC mapping above and invalidate cache lines before
+	 * every CPU read of a hardware-written frame.
+	 */
+	d->fb_va = devm_memremap(dev, d->pool_pa + VDEC_FB_OFF, d->fb_size,
+				 MEMREMAP_WB);
+	if (IS_ERR(d->fb_va)) {
+		ret = PTR_ERR(d->fb_va);
+		goto err_rmem;
+	}
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
@@ -3662,6 +4286,7 @@ static int mso9385_vdec_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_m2m;
 
+	vpu_gate_clocks(d);
 	platform_set_drvdata(pdev, d);
 	dev_info(dev, "registered /dev/video%d (pool %pa, %zu MiB, DPB %u MiB)\n",
 		 d->vfd.num, &d->pool_pa, d->pool_size >> 20, d->fb_size >> 20);
@@ -3686,9 +4311,43 @@ static void mso9385_vdec_remove(struct platform_device *pdev)
 	v4l2_m2m_release(d->m2m_dev);
 	v4l2_device_unregister(&d->v4l2_dev);
 	destroy_workqueue(d->wq);
+	vpu_gate_clocks(d);
 	vfree(d->fw_cache);
 	of_reserved_mem_device_release(&pdev->dev);
 }
+
+static int mso9385_vdec_suspend(struct device *dev)
+{
+	struct mso9385_vdec_dev *d = dev_get_drvdata(dev);
+	struct mso9385_vdec_ctx *tasks[VDEC_MAX_TASKS];
+	unsigned int i;
+
+	mutex_lock(&d->hw_mutex);
+	for (i = 0; i < VDEC_MAX_TASKS; i++)
+		tasks[i] = d->tasks[i];
+	mutex_unlock(&d->hw_mutex);
+
+	for (i = 0; i < VDEC_MAX_TASKS; i++) {
+		if (!tasks[i])
+			continue;
+		cancel_delayed_work_sync(&tasks[i]->worker);
+	}
+
+	mutex_lock(&d->hw_mutex);
+	if (!d->tasks[0] && !d->tasks[1])
+		vpu_gate_clocks(d);
+	mutex_unlock(&d->hw_mutex);
+	return 0;
+}
+
+static int mso9385_vdec_resume(struct device *dev)
+{
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(mso9385_vdec_pm_ops,
+				mso9385_vdec_suspend,
+				mso9385_vdec_resume);
 
 static const struct of_device_id mso9385_vdec_dt_ids[] = {
 	{ .compatible = "mstar,mso9385-vdec" },
@@ -3702,9 +4361,10 @@ static struct platform_driver mso9385_vdec_driver = {
 	.driver = {
 		.name = VDEC_NAME,
 		.of_match_table = mso9385_vdec_dt_ids,
+		.pm = pm_sleep_ptr(&mso9385_vdec_pm_ops),
 	},
 };
 module_platform_driver(mso9385_vdec_driver);
 
-MODULE_DESCRIPTION("MStar MSO9385 VPU-R2 + HVD/EVD V4L2 Video Decoder");
+MODULE_DESCRIPTION("MStar MSO9385 VPU-R2 + HVD/EVD/MVD V4L2 Video Decoder");
 MODULE_LICENSE("GPL");

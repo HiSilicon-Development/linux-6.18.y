@@ -43,7 +43,7 @@ config VIDEO_MSTAR_MSO9385_DIP
 	  Enable the MStar MSO9385 XC DIP V4L2 memory-to-memory driver.
 
 config VIDEO_MSTAR_MSO9385_VDEC
-	tristate "MStar MSO9385 VPU-R2 HVD/EVD video decoder"
+	tristate "MStar MSO9385 VPU-R2 HVD/EVD/MVD video decoder"
 	depends on V4L_MEM2MEM_DRIVERS
 	depends on VIDEO_DEV && OF
 	depends on DMA_CMA
@@ -52,8 +52,8 @@ config VIDEO_MSTAR_MSO9385_VDEC
 	select V4L2_MEM2MEM_DEV
 	help
 	  Enable the MStar MSO9385 VPU-R2 + HVD/EVD/MVD stateful V4L2 video
-	  decoder supporting H.264, HEVC, VP9, AVS2, AVS/AVS+, VP8, MPEG-2
-	  and MPEG-4.
+	  decoder supporting H.264, HEVC, VP9, AVS2, AVS/AVS+, VP8,
+	  MPEG-1, MPEG-2 and MPEG-4.
 
 config VIDEO_MSTAR_MSO9385_MFE
 	tristate "MStar MSO9385 MFE H.264 video encoder"
