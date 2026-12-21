@@ -127,10 +127,6 @@ static const struct clk_ops mv310_mmc_mux_ops = {
 	.set_rate = mv310_mmc_set_rate,
 };
 
-static const struct clk_ops gk6323_emmc_clk_ops = {
-	.recalc_rate = mv310_mmc_recalc_rate,
-};
-
 static unsigned long gk6323_sdio_recalc_rate(struct clk_hw *hw,
 					     unsigned long parent_rate)
 {
@@ -141,8 +137,55 @@ static unsigned long gk6323_sdio_recalc_rate(struct clk_hw *hw,
 	return mv310_mmc_rates(mux, reg)[FIELD_GET(GENMASK(9, 8), reg)];
 }
 
+static long gk6323_sdio_round_rate(struct clk_hw *hw, unsigned long rate,
+				   unsigned long *parent_rate)
+{
+	struct mv310_mmc_mux *mux = to_mv310_mmc_mux(hw);
+	const unsigned long *rates = mv310_mmc_rates(mux, readl(mux->reg));
+	unsigned long best = 0, minimum = ULONG_MAX;
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		if (!rates[i])
+			continue;
+		if (rates[i] < minimum)
+			minimum = rates[i];
+		if (rates[i] <= rate && rates[i] > best)
+			best = rates[i];
+	}
+
+	return best ? best : minimum;
+}
+
+static int gk6323_sdio_set_rate(struct clk_hw *hw, unsigned long rate,
+				unsigned long parent_rate)
+{
+	struct mv310_mmc_mux *mux = to_mv310_mmc_mux(hw);
+	const unsigned long *rates;
+	unsigned long flags;
+	u32 reg;
+	int i, ret = -EINVAL;
+
+	spin_lock_irqsave(&hisi_clk_lock, flags);
+	reg = readl(mux->reg);
+	rates = mv310_mmc_rates(mux, reg);
+	for (i = 0; i < 4; i++) {
+		if (!rates[i] || rates[i] != rate)
+			continue;
+		reg = (reg & ~GENMASK(9, 8)) | FIELD_PREP(GENMASK(9, 8), i);
+		writel(reg, mux->reg);
+		ret = 0;
+		break;
+	}
+	spin_unlock_irqrestore(&hisi_clk_lock, flags);
+
+	return ret;
+}
+
 static const struct clk_ops gk6323_sdio_clk_ops = {
 	.recalc_rate = gk6323_sdio_recalc_rate,
+	.round_rate = gk6323_sdio_round_rate,
+	.set_rate = gk6323_sdio_set_rate,
 };
 
 static struct clk_hw *mv310_register_mmc_mux(struct device *dev,
@@ -183,8 +226,7 @@ static struct clk_hw *mv310_register_mmc_mux(struct device *dev,
 	{ id ## _HDMI_BYPASS, name "_hdmi_bypass", NULL, 0, 0x10c, 1, 0 }, \
 	{ id ## _HDMI_OSC, name "_hdmi_osc", NULL, 0, 0x10c, 2, 0 }, \
 	{ id ## _HDMI_OS, name "_hdmi_os", NULL, 0, 0x10c, 4, 0 }, \
-	{ id ## _HDMI_AS, name "_hdmi_as", NULL, 0, 0x10c, 5, 0 }, \
-	{ id ## _HDMI_TMDS, name "_hdmi_tmds", NULL, 0, 0x110, 0, 0 }
+	{ id ## _HDMI_AS, name "_hdmi_as", NULL, 0, 0x10c, 5, 0 }
 
 /* Both V500 products use CRG35 and CRG203 for the encoder and SMMU. */
 #define HISTB_VENC_GATES(id, name) \
@@ -194,12 +236,26 @@ static struct clk_hw *mv310_register_mmc_mux(struct device *dev,
 	{ id ## _VENC_SMMU, name "_venc_smmu", NULL, 0, 0x32c, 0, 0 }
 
 static const struct hisi_gate_clock gk6323_gate_clks[] = {
+	{ GK6323_CLK_ADAC, "gk6323_adac", NULL, 0, 0x114, 0, 0 },
 	{ GK6323_CLK_AIAO, "gk6323_aiao", "gk6323_aiao_mux",
 	  CLK_SET_RATE_PARENT, 0x118, 0, 0 },
+	{ GK6323_CLK_EMMC_BIU, "gk6323_emmc_biu", NULL, CLK_IGNORE_UNUSED, 0xa0, 0, 0 },
+	{ GK6323_CLK_EMMC_CIU, "gk6323_emmc_ciu", "gk6323_emmc_mux",
+	  CLK_SET_RATE_PARENT | CLK_GET_RATE_NOCACHE | CLK_IGNORE_UNUSED, 0xa0, 1, 0 },
+	{ GK6323_CLK_I2C0, "gk6323_i2c0", "gk6323_apb",
+	  CLK_SET_RATE_PARENT, 0x6c, 4, 0 },
+	{ GK6323_CLK_I2C1, "gk6323_i2c1", "gk6323_apb",
+	  CLK_SET_RATE_PARENT, 0x6c, 8, 0 },
+	{ GK6323_CLK_I2C2, "gk6323_i2c2", "gk6323_apb",
+	  CLK_SET_RATE_PARENT, 0x6c, 12, 0 },
+	{ GK6323_CLK_SPI0, "gk6323_spi0", "gk6323_apb",
+	  CLK_SET_RATE_PARENT, 0x70, 0, 0 },
 	HISTB_DISPLAY_GATES(GK6323_CLK, "gk6323"),
 	HISTB_VENC_GATES(GK6323_CLK, "gk6323"),
 	{ GK6323_CLK_JPGD_CORE, "gk6323_jpgd_core", NULL, 0, 0x7c, 0, 0 },
 	{ GK6323_CLK_JPGD_SMMU, "gk6323_jpgd_smmu", NULL, 0, 0x334, 0, 0 },
+	{ GK6323_CLK_TDE_CORE, "gk6323_tde_core", NULL, 0, 0x94, 0, 0 },
+	{ GK6323_CLK_TDE_SMMU, "gk6323_tde_smmu", NULL, 0, 0x330, 0, 0 },
 	/* GK6323 factory VPSS clock: CRG f0 bit 0. */
 	{ GK6323_CLK_VPSS_CORE, "gk6323_vpss_core", NULL, 0, 0xf0, 0, 0 },
 	/* Stock GK6323 PNG HAL uses CRG33 and CRG210. */
@@ -207,7 +263,12 @@ static const struct hisi_gate_clock gk6323_gate_clks[] = {
 	{ GK6323_CLK_PNG_SMMU, "gk6323_png_smmu", NULL, 0, 0x348, 0, 0 },
 	{ GK6323_CLK_SDIO_BIU, "gk6323_sdio_biu", NULL, 0, 0x28c, 0, 0 },
 	{ GK6323_CLK_SDIO_CIU, "gk6323_sdio_ciu", "gk6323_sdio_mux",
-	  CLK_GET_RATE_NOCACHE, 0x28c, 1, 0 },
+	  CLK_SET_RATE_PARENT | CLK_GET_RATE_NOCACHE, 0x28c, 1, 0 },
+	{ GK6323_CLK_HDMI_CEC, "gk6323_hdmi_cec", NULL, 0, 0x10c, 3, 0 },
+	{ GK6323_CLK_SPACC, "gk6323_spacc", NULL, 0, 0x3c0, 0, 0 },
+	{ GK6323_CLK_DMX_BUS, "gk6323_dmx_bus", NULL, 0, 0xfc, 0, 0 },
+	{ GK6323_CLK_DMX, "gk6323_dmx", NULL, 0, 0xfc, 1, 0 },
+	{ GK6323_CLK_DMX_27M, "gk6323_dmx_27m", NULL, 0, 0xfc, 2, 0 },
 };
 
 /*
@@ -250,12 +311,41 @@ static const struct hisi_gate_clock mv310_gate_clks[] = {
 	/* MV310 PNG decoder: CRG33 and CRG210. */
 	{ HI3798MV310_PNG_CORE, "mv310_png_core", NULL, 0, 0x84, 0, 0 },
 	{ HI3798MV310_PNG_SMMU, "mv310_png_smmu", NULL, 0, 0x348, 0, 0 },
+	{ HI3798MV310_TDE_CORE, "mv310_tde_core", NULL, 0, 0x94, 0, 0 },
+	{ HI3798MV310_TDE_SMMU, "mv310_tde_smmu", NULL, 0, 0x330, 0, 0 },
 	{ HI3798MV310_VPSS_CORE, "mv310_vpss_core", NULL, 0, 0xf0, 0, 0 },
+	{ HI3798MV310_I2C0_CLK, "mv310_i2c0", "mv310_apb",
+	  CLK_SET_RATE_PARENT, 0x6c, 4, 0 },
+	{ HI3798MV310_I2C1_CLK, "mv310_i2c1", "mv310_apb",
+	  CLK_SET_RATE_PARENT, 0x6c, 8, 0 },
+	{ HI3798MV310_I2C2_CLK, "mv310_i2c2", "mv310_apb",
+	  CLK_SET_RATE_PARENT, 0x6c, 12, 0 },
+	{ HI3798MV310_SPI0_CLK, "mv310_spi0", "mv310_apb",
+	  CLK_SET_RATE_PARENT, 0x70, 0, 0 },
+	{ HI3798MV310_SPACC_CLK, "mv310_spacc", NULL, 0, 0x3c0, 0, 0 },
+	{ HI3798MV310_DMX_BUS_CLK, "mv310_dmx_bus", NULL, 0, 0xfc, 0, 0 },
+	{ HI3798MV310_DMX_CLK, "mv310_dmx", NULL, 0, 0xfc, 1, 0 },
+	{ HI3798MV310_DMX_27M_CLK, "mv310_dmx_27m", NULL, 0, 0xfc, 2, 0 },
 };
 
 /* Normal SDR tap angles. DDR/HS400 half-cycle phase interpretation is not used. */
 static u32 mv310_phase_degrees[] = { 0, 45, 90, 135, 180, 225, 270, 315 };
 static u32 mv310_phase_values[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+
+static const struct hisi_phase_clock gk6323_phase_clks[] = {
+	{ GK6323_CLK_EMMC_SAMPLE, "gk6323_emmc_sample", "gk6323_emmc_ciu",
+	  CLK_SET_RATE_PARENT, 0xa0, 12, 3, mv310_phase_degrees,
+	  mv310_phase_values, ARRAY_SIZE(mv310_phase_values) },
+	{ GK6323_CLK_EMMC_DRIVE, "gk6323_emmc_drive", "gk6323_emmc_ciu",
+	  CLK_SET_RATE_PARENT, 0xa0, 16, 3, mv310_phase_degrees,
+	  mv310_phase_values, ARRAY_SIZE(mv310_phase_values) },
+	{ GK6323_CLK_SDIO_SAMPLE, "gk6323_sdio_sample", "gk6323_sdio_ciu",
+	  CLK_SET_RATE_PARENT, 0x28c, 12, 3, mv310_phase_degrees,
+	  mv310_phase_values, ARRAY_SIZE(mv310_phase_values) },
+	{ GK6323_CLK_SDIO_DRIVE, "gk6323_sdio_drive", "gk6323_sdio_ciu",
+	  CLK_SET_RATE_PARENT, 0x28c, 16, 3, mv310_phase_degrees,
+	  mv310_phase_values, ARRAY_SIZE(mv310_phase_values) },
+};
 
 static const struct hisi_phase_clock mv310_phase_clks[] = {
 	{ HI3798MV310_MMC0_SAMPLE, "mv310_mmc0_sample", "mv310_mmc0_ciu",
@@ -671,6 +761,133 @@ static const struct clk_ops mv310_pixel_ops = {
 	.set_rate = mv310_pixel_set,
 };
 
+struct mv310_tmds_clk {
+	struct clk_hw hw;
+	void __iomem *base;
+	unsigned long rate;
+};
+
+#define to_mv310_tmds(_hw) container_of(_hw, struct mv310_tmds_clk, hw)
+
+static int mv310_tmds_enable(struct clk_hw *hw)
+{
+	struct mv310_tmds_clk *tmds = to_mv310_tmds(hw);
+	unsigned long flags;
+
+	spin_lock_irqsave(&hisi_clk_lock, flags);
+	writel(readl(tmds->base + 0x110) | BIT(0), tmds->base + 0x110);
+	spin_unlock_irqrestore(&hisi_clk_lock, flags);
+	return 0;
+}
+
+static void mv310_tmds_disable(struct clk_hw *hw)
+{
+	struct mv310_tmds_clk *tmds = to_mv310_tmds(hw);
+	unsigned long flags;
+
+	spin_lock_irqsave(&hisi_clk_lock, flags);
+	writel(readl(tmds->base + 0x110) & ~BIT(0), tmds->base + 0x110);
+	spin_unlock_irqrestore(&hisi_clk_lock, flags);
+}
+
+static int mv310_tmds_is_enabled(struct clk_hw *hw)
+{
+	return !!(readl(to_mv310_tmds(hw)->base + 0x110) & BIT(0));
+}
+
+static unsigned long mv310_tmds_recalc(struct clk_hw *hw, unsigned long parent)
+{
+	struct mv310_tmds_clk *tmds = to_mv310_tmds(hw);
+
+	return tmds->rate ?: parent;
+}
+
+static long mv310_tmds_round(struct clk_hw *hw, unsigned long rate,
+			     unsigned long *parent)
+{
+	if (rate < 25000000 || rate > 594000000)
+		return -EINVAL;
+	return rate;
+}
+
+/*
+ * Program CRG67[13:10] (SSC bypass divider) and CRG68[8:6] (TMDS clock divider)
+ * from the TMDS character clock and pixel parent clock (hisiv100 PHY table):
+ *   8-bit (ratio 1/2 or 1):   byp_div = 10 (<=340M) or 5 (>340M), phy_pix = tmds
+ *  10-bit (ratio 5/8 or 5/4): byp_div = 8,                        phy_pix = tmds * 4/5
+ *  12-bit (ratio 3/4 or 3/2): byp_div = 6 (<=340M) or 3 (>340M),  phy_pix = tmds * 2/3
+ */
+static int mv310_tmds_set(struct clk_hw *hw, unsigned long rate,
+			  unsigned long parent)
+{
+	struct mv310_tmds_clk *tmds = to_mv310_tmds(hw);
+	unsigned long phy_pix, flags;
+	u64 ratio_x8;
+	u32 ssc_div, tmds_div, reg;
+
+	if (rate < 25000000 || rate > 594000000)
+		return -EINVAL;
+	ratio_x8 = parent ? DIV_ROUND_CLOSEST_ULL((u64)rate * 8, parent) : 8;
+	if (ratio_x8 == 5 || ratio_x8 == 10) {
+		phy_pix = div_u64((u64)rate * 4, 5);
+		ssc_div = 7;
+	} else if (ratio_x8 == 6 || ratio_x8 == 12) {
+		phy_pix = div_u64((u64)rate * 2, 3);
+		ssc_div = phy_pix > 340000000 ? 2 : 5;
+	} else {
+		phy_pix = rate;
+		ssc_div = rate > 340000000 ? 4 : 9;
+	}
+	tmds_div = phy_pix <= 50000000 ? 7 : phy_pix <= 100000000 ? 3 :
+		   phy_pix <= 200000000 ? 1 : 0;
+
+	spin_lock_irqsave(&hisi_clk_lock, flags);
+	reg = (readl(tmds->base + 0x10c) & ~GENMASK(13, 10)) |
+	      FIELD_PREP(GENMASK(13, 10), ssc_div);
+	writel(reg, tmds->base + 0x10c);
+	reg = (readl(tmds->base + 0x110) & ~MV310_TMDS_DIV) |
+	      FIELD_PREP(MV310_TMDS_DIV, tmds_div);
+	writel(reg, tmds->base + 0x110);
+	tmds->rate = rate;
+	spin_unlock_irqrestore(&hisi_clk_lock, flags);
+	return 0;
+}
+
+static const struct clk_ops mv310_tmds_ops = {
+	.enable = mv310_tmds_enable,
+	.disable = mv310_tmds_disable,
+	.is_enabled = mv310_tmds_is_enabled,
+	.recalc_rate = mv310_tmds_recalc,
+	.round_rate = mv310_tmds_round,
+	.set_rate = mv310_tmds_set,
+};
+
+static int mv310_register_tmds(struct device *dev, struct hisi_clock_data *data,
+			       unsigned int id, const char *name,
+			       const char *parent_name)
+{
+	struct clk_init_data init = {
+		.name = name,
+		.ops = &mv310_tmds_ops,
+		.flags = CLK_GET_RATE_NOCACHE,
+		.parent_names = &parent_name,
+		.num_parents = 1,
+	};
+	struct mv310_tmds_clk *tmds;
+	struct clk *clk;
+
+	tmds = devm_kzalloc(dev, sizeof(*tmds), GFP_KERNEL);
+	if (!tmds)
+		return -ENOMEM;
+	tmds->base = data->base;
+	tmds->hw.init = &init;
+	clk = devm_clk_register(dev, &tmds->hw);
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
+	data->clk_data.clks[id] = clk;
+	return 0;
+}
+
 static int mv310_register_pixel(struct device *dev, struct hisi_clock_data *data,
 				unsigned int id, const char *name)
 {
@@ -825,7 +1042,7 @@ static int gk6323_crg_probe(struct platform_device *pdev)
 	data = hisi_clk_alloc(pdev, GK6323_NR_CLKS);
 	if (!data)
 		return -ENOMEM;
-	clk = hisi_histb_cpu_clk_register(dev, data->base, "gk6323_cpu", 1200000000UL);
+	clk = hisi_histb_cpu_clk_register(dev, data->base, "gk6323_cpu", 1400000000UL);
 	if (IS_ERR(clk))
 		return PTR_ERR(clk);
 	data->clk_data.clks[GK6323_CLK_CPU] = clk;
@@ -833,13 +1050,16 @@ static int gk6323_crg_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/* The stock GK6323 clock driver decodes the same two CRG40 banks. */
-	hw = mv310_register_mmc_mux(dev, data->base, "gk6323_emmc_ciu", 0xa0,
-				    mv310_emmc_rates, mv310_emmc_mode1_rates,
-				    &gk6323_emmc_clk_ops);
+	hw = devm_clk_hw_register_fixed_rate(dev, "gk6323_apb", NULL, 0, 100000000);
 	if (IS_ERR(hw))
 		return PTR_ERR(hw);
-	data->clk_data.clks[GK6323_CLK_EMMC_CIU] = hw->clk;
+
+	/* The stock GK6323 clock driver decodes the same two CRG40 banks. */
+	hw = mv310_register_mmc_mux(dev, data->base, "gk6323_emmc_mux", 0xa0,
+				    mv310_emmc_rates, mv310_emmc_mode1_rates,
+				    &mv310_mmc_mux_ops);
+	if (IS_ERR(hw))
+		return PTR_ERR(hw);
 
 	hw = mv310_register_mmc_mux(dev, data->base, "gk6323_sdio_mux", 0x28c,
 				    mv310_sdio_rates, gk6323_sdio_mode1_rates,
@@ -861,6 +1081,10 @@ static int gk6323_crg_probe(struct platform_device *pdev)
 	ret = mv310_register_pixel(dev, data, GK6323_CLK_HDMI_PIXEL, "gk6323_pixel");
 	if (ret)
 		return ret;
+	ret = mv310_register_tmds(dev, data, GK6323_CLK_HDMI_TMDS,
+				  "gk6323_hdmi_tmds", "gk6323_pixel");
+	if (ret)
+		return ret;
 	ret = histb_register_venc_mux(dev, data->base);
 	if (ret)
 		return ret;
@@ -871,6 +1095,10 @@ static int gk6323_crg_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	ret = devm_add_action_or_reset(dev, gk6323_unregister_gates, data);
+	if (ret)
+		return ret;
+	ret = hisi_clk_register_phase(dev, gk6323_phase_clks,
+				      ARRAY_SIZE(gk6323_phase_clks), data);
 	if (ret)
 		return ret;
 	ret = of_clk_add_provider(dev->of_node, of_clk_src_onecell_get, &data->clk_data);
@@ -920,6 +1148,10 @@ static int hi3798mv310_crg_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	hw = devm_clk_hw_register_fixed_rate(dev, "mv310_apb", NULL, 0, 100000000);
+	if (IS_ERR(hw))
+		return PTR_ERR(hw);
+
 	hw = mv310_register_mmc_mux(dev, data->base, "mv310_mmc0_mux", 0xa0,
 				    mv310_emmc_rates, mv310_emmc_mode1_rates,
 				    &mv310_mmc_mux_ops);
@@ -935,6 +1167,10 @@ static int hi3798mv310_crg_probe(struct platform_device *pdev)
 		return PTR_ERR(hw);
 
 	ret = mv310_register_pixel(dev, data, HI3798MV310_HDMI_PIXEL, "mv310_pixel");
+	if (ret)
+		return ret;
+	ret = mv310_register_tmds(dev, data, HI3798MV310_HDMI_TMDS,
+				  "mv310_hdmi_tmds", "mv310_pixel");
 	if (ret)
 		return ret;
 	ret = histb_register_venc_mux(dev, data->base);

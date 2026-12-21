@@ -57,6 +57,7 @@ static const unsigned long histb_cpu_rates[] = {
 	600000000,
 	800000000,
 	1200000000,
+	1400000000,
 	1600000000,
 };
 
@@ -300,7 +301,9 @@ static u32 gk6323_cpu_axi_div(unsigned long rate)
 {
 	/* GK6323 CRG18/85: the vendor table supplies these ratios. */
 	return FIELD_PREP(GK6323_CPU_AXI_MASK,
-			  rate <= 600000000 ? 5 : rate <= 800000000 ? 4 : 2);
+			  rate <= 600000000 ? 5 :
+			  rate <= 800000000 ? 4 :
+			  rate <= 1200000000 ? 2 : 1);
 }
 
 static int gk6323_cpu_update_axi(struct histb_cpu_clk *cpu, u32 div)
