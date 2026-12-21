@@ -935,13 +935,31 @@ enum drm_mode_status
 drm_hdmi_connector_mode_valid(struct drm_connector *connector,
 			      const struct drm_display_mode *mode)
 {
+	const struct drm_display_info *info = &connector->display_info;
+	enum drm_mode_status status = MODE_ERROR;
 	unsigned long long clock;
 
-	clock = drm_hdmi_compute_mode_clock(mode, 8, HDMI_COLORSPACE_RGB);
-	if (!clock)
-		return MODE_ERROR;
+	if (!drm_mode_is_420_only(info, mode)) {
+		clock = drm_hdmi_compute_mode_clock(mode, 8, HDMI_COLORSPACE_RGB);
+		if (!clock)
+			return MODE_ERROR;
 
-	return hdmi_clock_valid(connector, mode, clock);
+		status = hdmi_clock_valid(connector, mode, clock);
+		if (status == MODE_OK)
+			return MODE_OK;
+	}
+
+	if (connector->ycbcr_420_allowed &&
+	    (connector->hdmi.supported_formats & BIT(HDMI_COLORSPACE_YUV420)) &&
+	    (drm_mode_is_420_only(info, mode) || drm_mode_is_420_also(info, mode))) {
+		clock = drm_hdmi_compute_mode_clock(mode, 8, HDMI_COLORSPACE_YUV420);
+		if (!clock)
+			return MODE_ERROR;
+
+		return hdmi_clock_valid(connector, mode, clock);
+	}
+
+	return status;
 }
 EXPORT_SYMBOL(drm_hdmi_connector_mode_valid);
 

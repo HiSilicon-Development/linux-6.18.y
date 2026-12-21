@@ -2,6 +2,7 @@
 #ifndef __HISTB_HDMI_AUDIO_H__
 #define __HISTB_HDMI_AUDIO_H__
 
+#include <linux/workqueue.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_edid.h>
 #include <drm/drm_eld.h>
@@ -13,6 +14,9 @@
 struct histb_hdmi_audio {
 	struct mutex *lock;
 	struct platform_device *codec;
+	struct work_struct plugged_work;
+	hdmi_codec_plugged_cb plugged_cb;
+	struct device *codec_dev;
 	void *data;
 	int (*program)(void *data, const struct hdmi_codec_params *params);
 	void (*stop)(void *data);
@@ -287,11 +291,49 @@ static int histb_audio_get_eld(struct device *dev, void *data, u8 *buf, size_t l
 	return 0;
 }
 
+static void histb_audio_plugged_work(struct work_struct *work)
+{
+	struct histb_hdmi_audio *audio = container_of(work,
+						      struct histb_hdmi_audio,
+						      plugged_work);
+	hdmi_codec_plugged_cb fn;
+	struct device *codec_dev;
+	bool active;
+
+	mutex_lock(audio->lock);
+	fn = audio->plugged_cb;
+	codec_dev = audio->codec_dev;
+	active = audio->active && !audio->removing;
+	mutex_unlock(audio->lock);
+
+	if (fn && codec_dev)
+		fn(codec_dev, active);
+}
+
+static int histb_audio_hook_plugged_cb(struct device *dev, void *data,
+				       hdmi_codec_plugged_cb fn,
+				       struct device *codec_dev)
+{
+	struct histb_hdmi_audio *audio = data;
+	bool active;
+
+	mutex_lock(audio->lock);
+	audio->plugged_cb = fn;
+	audio->codec_dev = codec_dev;
+	active = audio->active && !audio->removing;
+	mutex_unlock(audio->lock);
+
+	if (fn && codec_dev)
+		fn(codec_dev, active);
+	return 0;
+}
+
 static const struct hdmi_codec_ops histb_audio_ops = {
 	.prepare = histb_audio_hw_params,
 	.audio_shutdown = histb_audio_shutdown,
 	.mute_stream = histb_audio_mute,
 	.get_eld = histb_audio_get_eld,
+	.hook_plugged_cb = histb_audio_hook_plugged_cb,
 };
 
 static int histb_audio_register(struct device *dev, struct histb_hdmi_audio *audio)
@@ -308,6 +350,7 @@ static int histb_audio_register(struct device *dev, struct histb_hdmi_audio *aud
 		.data = audio,
 	};
 
+	INIT_WORK(&audio->plugged_work, histb_audio_plugged_work);
 	audio->muted = true;
 	audio->codec = platform_device_register_data(dev, HDMI_CODEC_DRV_NAME,
 						    PLATFORM_DEVID_AUTO,
@@ -320,9 +363,12 @@ static void histb_audio_unregister(struct histb_hdmi_audio *audio)
 {
 	mutex_lock(audio->lock);
 	audio->removing = true;
+	audio->plugged_cb = NULL;
+	audio->codec_dev = NULL;
 	audio->stop(audio->data);
 	audio->active = false;
 	mutex_unlock(audio->lock);
+	cancel_work_sync(&audio->plugged_work);
 	platform_device_unregister(audio->codec);
 }
 
@@ -347,12 +393,19 @@ static int histb_audio_enable(struct histb_hdmi_audio *audio,
 		audio->eld[DRM_ELD_BASELINE_ELD_LEN] =
 			DIV_ROUND_UP(drm_eld_calc_baseline_block_size(audio->eld), 4);
 	}
+	/* Defer plugged_cb outside audio->lock: hdmi-codec calls back get_eld(). */
+	if (audio->plugged_cb && audio->codec_dev)
+		schedule_work(&audio->plugged_work);
 	return histb_audio_apply(audio);
 }
 
 static void histb_audio_disable(struct histb_hdmi_audio *audio)
 {
+	bool was_active = audio->active;
+
 	audio->active = false;
 	audio->stop(audio->data);
+	if (was_active && audio->plugged_cb && audio->codec_dev)
+		schedule_work(&audio->plugged_work);
 }
 #endif

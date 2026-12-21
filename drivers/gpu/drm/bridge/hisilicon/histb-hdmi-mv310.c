@@ -22,6 +22,9 @@
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/workqueue.h>
+#if IS_REACHABLE(CONFIG_CEC_CORE)
+#include <media/cec.h>
+#endif
 #include "histb-hdmi-audio.h"
 
 #include <drm/display/drm_hdmi_state_helper.h>
@@ -64,10 +67,12 @@
 #define MV310_PACK_FIFO_ST	0x1804
 #define MV310_AVI_HEADER		0x1818
 #define MV310_SPD_HEADER		0x1860
+#define MV310_DRM_HEADER		0x18a8
 #define MV310_VENDOR_HEADER	0x1980
 #define MV310_AVI_CFG		0x19a4
 #define MV310_SPD_CFG		0x19a8
 #define MV310_AUDIO_CFG		0x19ac
+#define MV310_DRM_CFG		0x19b4
 #define MV310_CP_CFG		0x19b8
 #define MV310_VENDOR_CFG		0x19d0
 #define MV310_AVMIXER		0x1a08
@@ -81,6 +86,20 @@
 #define MV310_DDC_CTRL		0x4040
 #define MV310_DDC_AON_STATE	0x4054
 #define MV310_DDC_MANUAL		0x405c
+
+#define GK6323_CEC_CTRL		0x4808
+#define GK6323_CEC_RX_STATE	0x480c
+#define GK6323_CEC_TX_INIT	0x481c
+#define GK6323_CEC_TX_DEST	0x4820
+#define GK6323_CEC_CAPTURE_ID	0x4824
+#define GK6323_CEC_TX_CMD0	0x4828
+#define GK6323_CEC_RX_CMD0	0x4838
+#define GK6323_CEC_IRQ_MASK	GENMASK(13, 4)
+#define GK6323_CEC_IRQ_TX_FULL	BIT(4)
+#define GK6323_CEC_IRQ_TX_NACK	BIT(6)
+#define GK6323_CEC_IRQ_TX_ACK	BIT(11)
+#define GK6323_CEC_IRQ_RX	BIT(12)
+#define GK6323_CEC_IRQ_RX_ERR	(BIT(5) | BIT(7) | BIT(8) | BIT(9))
 
 #define MV310_DDC_ERRORS		GENMASK(1, 0)
 #define MV310_DDC_BUSY		BIT(2)
@@ -113,6 +132,7 @@
 #define MV310_SYS_CTRL		0x48
 #define MV310_SYS_GATES		(BIT(19) | BIT(21) | BIT(22))
 #define MV310_SYS_RESETS		(BIT(20) | BIT(23) | BIT(24))
+#define MV310_TMDS		5
 #define MV310_PIXEL		6
 #define MV310_PERI_AUDIO_MUX	0x8b0
 #define MV310_PERI_AUDIO_MASK	GENMASK(4, 0)
@@ -132,15 +152,23 @@ struct mv310_hdmi {
 	struct regmap *perictrl;
 	struct clk_bulk_data clocks[ARRAY_SIZE(mv310_clock_names)];
 	struct reset_control_bulk_data resets[ARRAY_SIZE(mv310_reset_names)];
+	struct clk *cec_clk;
+	struct reset_control *cec_reset;
 	struct drm_bridge bridge;
 	/* Serializes DDC with suspend/remove and transmitter reinitialization. */
 	struct mutex lock;
 	struct histb_hdmi_audio audio;
 	struct delayed_work hpd_work;
+#if IS_REACHABLE(CONFIG_CEC_CORE)
+	struct cec_adapter *cec_adap;
+	u16 cec_log_mask;
+	bool cec_enabled;
+#endif
 	u32 saved_mux;
 	u32 saved_sysctrl;
 	u32 saved_audio_mux;
 	int irq;
+	int cec_irq;
 	int last_status;
 	bool gk6323;
 	bool powered;
@@ -235,17 +263,26 @@ static int mv310_power_on(struct mv310_hdmi *hdmi)
 	ret = clk_bulk_prepare_enable(MV310_PIXEL, hdmi->clocks);
 	if (ret)
 		goto restore_sysctrl;
+	if (hdmi->cec_clk) {
+		ret = clk_prepare_enable(hdmi->cec_clk);
+		if (ret)
+			goto disable_clocks;
+	}
 	ret = reset_control_bulk_assert(ARRAY_SIZE(hdmi->resets), hdmi->resets);
 	if (ret)
-		goto disable_clocks;
+		goto disable_cec_clk;
+	if (hdmi->cec_reset)
+		reset_control_assert(hdmi->cec_reset);
 	usleep_range(1000, 2000);
 	ret = regmap_update_bits(hdmi->sysctrl, MV310_SYS_CTRL,
 				 MV310_SYS_RESETS, 0);
 	if (ret)
-		goto disable_clocks;
+		goto disable_cec_clk;
 	ret = reset_control_bulk_deassert(ARRAY_SIZE(hdmi->resets), hdmi->resets);
 	if (ret)
 		goto assert_resets;
+	if (hdmi->cec_reset)
+		reset_control_deassert(hdmi->cec_reset);
 	usleep_range(1000, 2000);
 	mv310_hw_init(hdmi);
 	WRITE_ONCE(hdmi->powered, true);
@@ -255,6 +292,9 @@ assert_resets:
 	cleanup_ret = reset_control_bulk_assert(ARRAY_SIZE(hdmi->resets), hdmi->resets);
 	if (cleanup_ret)
 		dev_warn(hdmi->dev, "HDMI reset unwind failed: %d\n", cleanup_ret);
+disable_cec_clk:
+	if (hdmi->cec_clk)
+		clk_disable_unprepare(hdmi->cec_clk);
 disable_clocks:
 	clk_bulk_disable_unprepare(MV310_PIXEL, hdmi->clocks);
 restore_sysctrl:
@@ -286,12 +326,16 @@ static void mv310_power_off(struct mv310_hdmi *hdmi)
 	WRITE_ONCE(hdmi->powered, false);
 	if (hdmi->irq >= 0)
 		synchronize_irq(hdmi->irq);
+	if (hdmi->cec_irq >= 0 && hdmi->cec_irq != hdmi->irq)
+		synchronize_irq(hdmi->cec_irq);
 	mv310_phy_off(hdmi);
 	mv310_packets_off(hdmi);
 	if (hdmi->pixel_enabled) {
 		clk_disable_unprepare(hdmi->clocks[MV310_PIXEL].clk);
 		hdmi->pixel_enabled = false;
 	}
+	if (hdmi->cec_reset)
+		reset_control_assert(hdmi->cec_reset);
 	ret = reset_control_bulk_assert(ARRAY_SIZE(hdmi->resets), hdmi->resets);
 	if (ret)
 		dev_warn(hdmi->dev, "HDMI reset assertion failed: %d\n", ret);
@@ -300,6 +344,8 @@ static void mv310_power_off(struct mv310_hdmi *hdmi)
 				 MV310_SYS_RESETS);
 	if (ret)
 		dev_warn(hdmi->dev, "HDMI sysctrl reset failed: %d\n", ret);
+	if (hdmi->cec_clk)
+		clk_disable_unprepare(hdmi->cec_clk);
 	clk_bulk_disable_unprepare(MV310_PIXEL, hdmi->clocks);
 }
 
@@ -330,6 +376,10 @@ static void mv310_hpd_work(struct work_struct *work)
 		mutex_lock(&hdmi->lock);
 		histb_audio_disable(&hdmi->audio);
 		mutex_unlock(&hdmi->lock);
+#if IS_REACHABLE(CONFIG_CEC_CORE)
+		if (hdmi->cec_adap)
+			cec_phys_addr_invalidate(hdmi->cec_adap);
+#endif
 	}
 	if (status != hdmi->last_status) {
 		hdmi->last_status = status;
@@ -340,20 +390,179 @@ static void mv310_hpd_work(struct work_struct *work)
 		schedule_delayed_work(&hdmi->hpd_work, msecs_to_jiffies(100));
 }
 
+#if IS_REACHABLE(CONFIG_CEC_CORE)
+static void gk6323_cec_handle_irq(struct mv310_hdmi *hdmi, u32 pending)
+{
+	if (!hdmi->cec_adap || !hdmi->cec_enabled)
+		return;
+
+	if (pending & GK6323_CEC_IRQ_RX_ERR) {
+		mv310_update(hdmi->core, GK6323_CEC_CTRL, BIT(30), BIT(30));
+		udelay(2);
+		mv310_update(hdmi->core, GK6323_CEC_CTRL, BIT(30), 0);
+	}
+
+	if (pending & GK6323_CEC_IRQ_RX) {
+		unsigned int guard = 4;
+
+		while (guard--) {
+			u32 st = readl(hdmi->core + GK6323_CEC_RX_STATE);
+			u32 occ = (st >> 4) & 3;
+			struct cec_msg msg = {};
+			u32 op_cnt, i;
+
+			if (!occ)
+				break;
+			op_cnt = st & 0xf;
+			if (!(st & BIT(7)) && op_cnt <= 14) {
+				msg.msg[0] = (((st >> 12) & 0xf) << 4) | ((st >> 8) & 0xf);
+				msg.len = op_cnt + 2;
+				for (i = 0; i < 4; i++) {
+					u32 w = readl(hdmi->core + GK6323_CEC_RX_CMD0 + i * 4);
+					unsigned int b;
+
+					for (b = 0; b < 4 && (1 + i * 4 + b) < msg.len; b++)
+						msg.msg[1 + i * 4 + b] = (w >> (b * 8)) & 0xff;
+				}
+				if (msg.len <= CEC_MAX_MSG_SIZE)
+					cec_received_msg(hdmi->cec_adap, &msg);
+			}
+			mv310_update(hdmi->core, GK6323_CEC_CTRL, BIT(29), BIT(29));
+			udelay(2);
+			mv310_update(hdmi->core, GK6323_CEC_CTRL, BIT(29), 0);
+		}
+	}
+
+	if (pending & GK6323_CEC_IRQ_TX_ACK)
+		cec_transmit_attempt_done(hdmi->cec_adap, CEC_TX_STATUS_OK);
+	else if (pending & GK6323_CEC_IRQ_TX_NACK)
+		cec_transmit_attempt_done(hdmi->cec_adap, CEC_TX_STATUS_NACK);
+	else if (pending & GK6323_CEC_IRQ_TX_FULL)
+		cec_transmit_attempt_done(hdmi->cec_adap, CEC_TX_STATUS_ERROR);
+}
+
+static int gk6323_cec_adap_enable(struct cec_adapter *adap, bool enable)
+{
+	struct mv310_hdmi *hdmi = cec_get_drvdata(adap);
+
+	mutex_lock(&hdmi->lock);
+	hdmi->cec_enabled = enable;
+	if (hdmi->powered) {
+		if (enable) {
+			/* Clear reg_nack_hdr (bit 9) and i2c_cec_passthru (bit 18),
+			 * flush TX/RX FIFOs, and unmask AON CEC interrupts.
+			 */
+			mv310_update(hdmi->core, GK6323_CEC_CTRL,
+				     BIT(9) | BIT(14) | BIT(18) | BIT(30),
+				     BIT(14) | BIT(30));
+			udelay(5);
+			mv310_update(hdmi->core, GK6323_CEC_CTRL,
+				     BIT(14) | BIT(30), 0);
+			writel(GK6323_CEC_IRQ_MASK, hdmi->core + MV310_AON_INTR);
+			mv310_update(hdmi->core, MV310_AON_MASK,
+				     GK6323_CEC_IRQ_MASK, GK6323_CEC_IRQ_MASK);
+		} else {
+			mv310_update(hdmi->core, MV310_AON_MASK,
+				     GK6323_CEC_IRQ_MASK, 0);
+			mv310_update(hdmi->core, GK6323_CEC_CTRL,
+				     BIT(9) | BIT(18), BIT(9) | BIT(18));
+		}
+	}
+	mutex_unlock(&hdmi->lock);
+	return 0;
+}
+
+static int gk6323_cec_adap_log_addr(struct cec_adapter *adap, u8 logical_addr)
+{
+	struct mv310_hdmi *hdmi = cec_get_drvdata(adap);
+
+	mutex_lock(&hdmi->lock);
+	if (logical_addr == CEC_LOG_ADDR_INVALID)
+		hdmi->cec_log_mask = 0;
+	else
+		hdmi->cec_log_mask |= BIT(logical_addr);
+	if (hdmi->powered) {
+		writel(hdmi->cec_log_mask, hdmi->core + GK6323_CEC_CAPTURE_ID);
+		if (logical_addr != CEC_LOG_ADDR_INVALID)
+			writel(logical_addr & 0xf, hdmi->core + GK6323_CEC_TX_INIT);
+	}
+	mutex_unlock(&hdmi->lock);
+	return 0;
+}
+
+static int gk6323_cec_adap_transmit(struct cec_adapter *adap, u8 attempts,
+				    u32 signal_free_time, struct cec_msg *msg)
+{
+	struct mv310_hdmi *hdmi = cec_get_drvdata(adap);
+	u8 init = cec_msg_initiator(msg);
+	u8 dest = cec_msg_destination(msg);
+	unsigned int i;
+
+	mutex_lock(&hdmi->lock);
+	if (!hdmi->powered || !hdmi->cec_enabled) {
+		mutex_unlock(&hdmi->lock);
+		return -ENODEV;
+	}
+	writel(GK6323_CEC_IRQ_TX_ACK | GK6323_CEC_IRQ_TX_NACK | GK6323_CEC_IRQ_TX_FULL,
+	       hdmi->core + MV310_AON_INTR);
+	writel(init & 0xf, hdmi->core + GK6323_CEC_TX_INIT);
+	if (msg->len == 1) {
+		/* 1-byte polling message via reg_sd_poll_intern pulse. */
+		writel((dest & 0xf) | BIT(4), hdmi->core + GK6323_CEC_TX_DEST);
+		udelay(5);
+		writel(dest & 0xf, hdmi->core + GK6323_CEC_TX_DEST);
+	} else {
+		u32 op_cnt = msg->len - 2;
+
+		writel(dest & 0xf, hdmi->core + GK6323_CEC_TX_DEST);
+		for (i = 0; i < 4; i++) {
+			u32 w = 0;
+			unsigned int b;
+
+			for (b = 0; b < 4 && (1 + i * 4 + b) < msg->len; b++)
+				w |= (u32)msg->msg[1 + i * 4 + b] << (b * 8);
+			writel(w, hdmi->core + GK6323_CEC_TX_CMD0 + i * 4);
+		}
+		mv310_update(hdmi->core, GK6323_CEC_CTRL,
+			     GENMASK(25, 22) | GENMASK(28, 26) | BIT(19),
+			     ((op_cnt & 0xf) << 22) |
+			     ((clamp_t(u32, attempts, 1, 5) - 1) << 26) | BIT(19));
+		udelay(5);
+		mv310_update(hdmi->core, GK6323_CEC_CTRL, BIT(19), 0);
+	}
+	mutex_unlock(&hdmi->lock);
+	return 0;
+}
+
+static const struct cec_adap_ops gk6323_cec_ops = {
+	.adap_enable = gk6323_cec_adap_enable,
+	.adap_log_addr = gk6323_cec_adap_log_addr,
+	.adap_transmit = gk6323_cec_adap_transmit,
+};
+#endif
+
 static irqreturn_t mv310_irq(int irq, void *data)
 {
 	struct mv310_hdmi *hdmi = data;
-	u32 pending;
+	u32 pending, hpd, cec = 0;
 
 	if (!READ_ONCE(hdmi->powered))
 		return IRQ_NONE;
 	pending = readl(hdmi->core + MV310_AON_INTR) &
-		  readl(hdmi->core + MV310_AON_MASK) & MV310_HPD;
-	if (!pending)
+		  readl(hdmi->core + MV310_AON_MASK);
+	hpd = pending & MV310_HPD;
+#if IS_REACHABLE(CONFIG_CEC_CORE)
+	cec = pending & GK6323_CEC_IRQ_MASK;
+#endif
+	if (!hpd && !cec)
 		return IRQ_NONE;
-	writel(pending, hdmi->core + MV310_AON_INTR);
-	if (READ_ONCE(hdmi->hpd_enabled))
+	writel(hpd | cec, hdmi->core + MV310_AON_INTR);
+	if (hpd && READ_ONCE(hdmi->hpd_enabled))
 		schedule_delayed_work(&hdmi->hpd_work, 0);
+#if IS_REACHABLE(CONFIG_CEC_CORE)
+	if (cec)
+		gk6323_cec_handle_irq(hdmi, cec);
+#endif
 	return IRQ_HANDLED;
 }
 
@@ -366,8 +575,8 @@ static void mv310_hpd_enable(struct drm_bridge *bridge)
 	hdmi->last_status = -1;
 	if (hdmi->powered) {
 		writel(MV310_HPD, hdmi->core + MV310_AON_INTR);
-		writel(hdmi->irq >= 0 ? MV310_HPD : 0,
-		       hdmi->core + MV310_AON_MASK);
+		mv310_update(hdmi->core, MV310_AON_MASK, MV310_HPD,
+			     hdmi->irq >= 0 ? MV310_HPD : 0);
 		schedule_delayed_work(&hdmi->hpd_work, 0);
 	}
 	mutex_unlock(&hdmi->lock);
@@ -380,7 +589,7 @@ static void mv310_hpd_disable(struct drm_bridge *bridge)
 	mutex_lock(&hdmi->lock);
 	WRITE_ONCE(hdmi->hpd_enabled, false);
 	if (hdmi->powered)
-		writel(0, hdmi->core + MV310_AON_MASK);
+		mv310_update(hdmi->core, MV310_AON_MASK, MV310_HPD, 0);
 	mutex_unlock(&hdmi->lock);
 	if (hdmi->irq >= 0)
 		synchronize_irq(hdmi->irq);
@@ -525,6 +734,14 @@ static const struct drm_edid *mv310_edid_read(struct drm_bridge *bridge,
 	if (hdmi->powered && mv310_connected(hdmi))
 		edid = drm_edid_read_custom(connector, mv310_read_edid_block, hdmi);
 	mutex_unlock(&hdmi->lock);
+#if IS_REACHABLE(CONFIG_CEC_CORE)
+	if (hdmi->cec_adap && edid) {
+		const struct edid *raw = drm_edid_raw(edid);
+
+		if (raw)
+			cec_s_phys_addr_from_edid(hdmi->cec_adap, raw);
+	}
+#endif
 	return edid;
 }
 
@@ -534,6 +751,8 @@ static enum drm_mode_status mv310_mode_valid(struct drm_bridge *bridge,
 {
 	struct mv310_hdmi *hdmi = to_mv310(bridge);
 	unsigned long rate = mode->clock * 1000UL;
+	bool yuv420_ok = drm_mode_is_420_only(info, mode) ||
+			 drm_mode_is_420_also(info, mode);
 	long rounded;
 
 	if (mode->flags & DRM_MODE_FLAG_INTERLACE)
@@ -543,6 +762,8 @@ static enum drm_mode_status mv310_mode_valid(struct drm_bridge *bridge,
 		return MODE_BAD;
 	if (mode->clock < 25000)
 		return MODE_CLOCK_LOW;
+	if (yuv420_ok && (rate > 340000000 || drm_mode_is_420_only(info, mode)))
+		rate /= 2;
 	if (rate > MV310_MAX_TMDS)
 		return MODE_CLOCK_HIGH;
 	if (rate > 340000000 && (!info->is_hdmi || !info->hdmi.scdc.supported ||
@@ -567,19 +788,25 @@ static int mv310_atomic_check(struct drm_bridge *bridge,
 			      struct drm_crtc_state *crtc_state,
 			      struct drm_connector_state *conn_state)
 {
+	struct mv310_hdmi *hdmi = to_mv310(bridge);
 	int ret;
+
+	(void)hdmi;
 
 	if (mv310_mode_valid(bridge, &conn_state->connector->display_info,
 			     &crtc_state->adjusted_mode) != MODE_OK)
-		return -EINVAL;
-	if (conn_state->hdr_output_metadata)
 		return -EINVAL;
 	ret = drm_atomic_helper_connector_hdmi_check(conn_state->connector,
 						     bridge_state->base.state);
 	if (ret)
 		return ret;
+	if (conn_state->hdmi.output_bpc != 8 &&
+	    conn_state->hdmi.output_bpc != 10)
+		return -EINVAL;
+	if (conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV420 ||
+	    conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV444)
+		return 0;
 	if (conn_state->hdmi.output_format != HDMI_COLORSPACE_RGB ||
-	    conn_state->hdmi.output_bpc != 8 ||
 	    conn_state->hdmi.broadcast_rgb == DRM_HDMI_BROADCAST_RGB_LIMITED)
 		return -EINVAL;
 	conn_state->hdmi.is_limited_range = false;
@@ -603,6 +830,10 @@ static int mv310_packet_registers(enum hdmi_infoframe_type type,
 	case HDMI_INFOFRAME_TYPE_SPD:
 		*header = MV310_SPD_HEADER;
 		*config = MV310_SPD_CFG;
+		return 0;
+	case HDMI_INFOFRAME_TYPE_DRM:
+		*header = MV310_DRM_HEADER;
+		*config = MV310_DRM_CFG;
 		return 0;
 	case HDMI_INFOFRAME_TYPE_VENDOR:
 		*header = MV310_VENDOR_HEADER;
@@ -670,9 +901,9 @@ static int mv310_audio_program(void *data, const struct hdmi_codec_params *param
 				    buffer, ret);
 	if (ret)
 		return ret;
-	/* hisiv100 hdmi_hal_ctrl.c:2980-3031, hdmi_reg_audio_path.h.
+	/* hisiv100 hdmi_hal_ctrl.c:2980-3065, hdmi_reg_audio_path.h.
 	 * GK6323 feeds the HDMI audio input from internal AIAO S/PDIF pad 0;
-	 * MV310 uses I2S stereo layout 0, SD0. Automatic CTS tracks AIAO.
+	 * MV310 uses I2S (2/6/8ch LPCM and 8-slot HBR). Automatic CTS tracks AIAO.
 	 */
 	if (hdmi->gk6323) {
 		writel(0xf00, hdmi->core + MV310_AUDIO_FIFO);
@@ -689,26 +920,40 @@ static int mv310_audio_program(void *data, const struct hdmi_codec_params *param
 		       hdmi->core + MV310_AUDIO_CTRL);
 		return 0;
 	}
-	writel((status[4] & 0xf) << 8, hdmi->core + MV310_AUDIO_I2S);
-	writel(status[0] | status[1] << 8 | status[2] << 16 | status[3] << 24,
-	       hdmi->core + MV310_AUDIO_CHST0);
-	writel(status[4], hdmi->core + MV310_AUDIO_CHST1);
-	writel(0xf00, hdmi->core + MV310_AUDIO_FIFO);
-	writel(histb_audio_n(params->sample_rate), hdmi->core + MV310_AUDIO_N);
-	writel(BIT(0) | BIT(2), hdmi->core + MV310_AUDIO_ACR);
-	mv310_update(hdmi->core, MV310_PWD_RESET, BIT(7) | BIT(8), BIT(7) | BIT(8));
-	udelay(5);
-	mv310_update(hdmi->core, MV310_PWD_RESET, BIT(7) | BIT(8), 0);
-	writel(0xe4000 | BIT(4) | BIT(0), hdmi->core + MV310_AUDIO_CTRL);
+	{
+		bool hbr = histb_audio_hbr(params);
+		u32 lanes = (hbr || params->channels > 2) ? 0xf : 0x1;
+		u32 layout = (!hbr && params->channels > 2) ? BIT(2) : 0;
+
+		writel((hbr ? BIT(0) : 0) | ((status[4] & 0xf) << 8),
+		       hdmi->core + MV310_AUDIO_I2S);
+		writel(status[0] | status[1] << 8 | status[2] << 16 | status[3] << 24,
+		       hdmi->core + MV310_AUDIO_CHST0);
+		writel(status[4], hdmi->core + MV310_AUDIO_CHST1);
+		writel(hbr ? 0x000 : 0xf00, hdmi->core + MV310_AUDIO_FIFO);
+		writel(histb_audio_n(params->sample_rate), hdmi->core + MV310_AUDIO_N);
+		writel(BIT(0) | BIT(2), hdmi->core + MV310_AUDIO_ACR);
+		mv310_update(hdmi->core, MV310_PWD_RESET,
+			     BIT(6) | BIT(7) | BIT(8),
+			     BIT(6) | BIT(7) | BIT(8));
+		udelay(5);
+		mv310_update(hdmi->core, MV310_PWD_RESET,
+			     BIT(6) | BIT(7) | BIT(8), 0);
+		writel(0xe4000 | (lanes << 4) | layout | BIT(0),
+		       hdmi->core + MV310_AUDIO_CTRL);
+	}
 	return 0;
 }
 
-static int mv310_phy_configure(struct mv310_hdmi *hdmi, unsigned long rate)
+static int mv310_phy_configure(struct mv310_hdmi *hdmi, unsigned long tmds_rate,
+			       unsigned long phy_pix_rate)
 {
+	unsigned long rate = tmds_rate;
 	u32 divider, main_clk, main_data, de, cap, term_clk, term, status, cap_enable;
 
-	divider = rate <= 50000000 ? 3 : rate <= 100000000 ? 2 :
-		  rate <= 200000000 ? 1 : 0;
+	/* hisiv100 hdmi_hal_phy.c: divider tracks phy pixel clock (pix/2 in 4:2:0). */
+	divider = phy_pix_rate <= 50000000 ? 3 : phy_pix_rate <= 100000000 ? 2 :
+		  phy_pix_rate <= 200000000 ? 1 : 0;
 	if (hdmi->gk6323) {
 		/* Stock GK6323 analogue table, not the MV310 drive strengths. */
 		main_clk = rate <= 340000000 ? 0x18 : 0x17;
@@ -731,7 +976,8 @@ static int mv310_phy_configure(struct mv310_hdmi *hdmi, unsigned long rate)
 	}
 	mv310_update(hdmi->phy, MV310_PHY_POWER,
 		     MV310_PHY_SUPPLY_PD | GENMASK(22, 21) | GENMASK(18, 11) | BIT(4),
-		     divider << 21 | 1 << 11 | BIT(4));
+		     divider << 21 |
+		     ((hdmi->gk6323 && rate > 340000000 ? 0x55 : 1) << 11) | BIT(4));
 	mv310_update(hdmi->phy, MV310_PHY_PLL,
 		     GENMASK(17, 14) | GENMASK(11, 5) | BIT(19),
 		     3 << 14 | 0x20 << 5);
@@ -746,7 +992,11 @@ static int mv310_phy_configure(struct mv310_hdmi *hdmi, unsigned long rate)
 		     rate > 340000000 ? 0 : 0x1f << 9);
 	writel(rate > 340000000 ? 0xfffff : 0x01f07c1f,
 	       hdmi->phy + MV310_PHY_CLK_LOW);
+	mv310_update(hdmi->phy, MV310_PHY_FBSSC, GENMASK(27, 0), 0x00640000);
+	udelay(5);
 	mv310_update(hdmi->phy, MV310_PHY_FBSSC, GENMASK(27, 0), 0x01640000);
+	udelay(5);
+	mv310_update(hdmi->phy, MV310_PHY_FBSSC, GENMASK(27, 0), 0x00640000);
 	writel(0, hdmi->phy + MV310_PHY_FBSTEP);
 	mv310_update(hdmi->phy, MV310_PHY_PLL_TEST, GENMASK(19, 0), 0);
 	mv310_update(hdmi->phy, MV310_PHY_MAIN, GENMASK(29, 0),
@@ -775,8 +1025,6 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 	struct drm_connector *connector;
 	struct drm_connector_state *conn_state;
 	struct drm_crtc_state *crtc_state;
-	unsigned long rate;
-	int ret;
 
 	connector = drm_atomic_get_new_connector_for_encoder(state, bridge->encoder);
 	if (!connector)
@@ -787,38 +1035,63 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
 	if (!crtc_state)
 		return;
-	rate = crtc_state->adjusted_mode.clock * 1000UL;
+	{
+	bool yuv420 = conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV420;
+	bool yuv444 = conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV444;
+	unsigned int bpc = conn_state->hdmi.output_bpc ?: 8;
+	unsigned long pixel_rate = crtc_state->adjusted_mode.clock * 1000UL;
+	unsigned long phy_pix_rate = yuv420 ? pixel_rate / 2 : pixel_rate;
+	unsigned long tmds_rate = conn_state->hdmi.tmds_char_rate ?
+				  (unsigned long)conn_state->hdmi.tmds_char_rate :
+				  pixel_rate;
+	unsigned long rate = tmds_rate;
+	int ret;
+
 	mutex_lock(&hdmi->lock);
 	if (!hdmi->powered) {
 		ret = -EHOSTDOWN;
 		goto error;
 	}
 	mv310_phy_off(hdmi);
-	ret = clk_set_rate(hdmi->clocks[MV310_PIXEL].clk, rate);
+	ret = clk_set_rate(hdmi->clocks[MV310_PIXEL].clk, pixel_rate);
 	if (ret)
 		goto error;
-	if (abs_diff(clk_get_rate(hdmi->clocks[MV310_PIXEL].clk), rate) > rate / 1000) {
+	if (abs_diff(clk_get_rate(hdmi->clocks[MV310_PIXEL].clk), pixel_rate) > pixel_rate / 1000) {
 		ret = -ERANGE;
 		goto error;
 	}
+	ret = clk_set_rate(hdmi->clocks[MV310_TMDS].clk, tmds_rate);
+	if (ret)
+		goto error;
 	ret = clk_prepare_enable(hdmi->clocks[MV310_PIXEL].clk);
 	if (ret)
 		goto error;
 	hdmi->pixel_enabled = true;
-	ret = mv310_phy_configure(hdmi, rate);
+	ret = mv310_phy_configure(hdmi, rate, phy_pix_rate);
 	if (ret)
 		goto error;
-	/* Native R/G/B lanes feed the HDMI Cr/Y/Cb inputs. */
-	writel(0x11, hdmi->core + MV310_VIDEO_DMUX);
 	writel(4, hdmi->core + MV310_DITHER);
-	writel(0x880, hdmi->core + MV310_CSC);
-	writel(8, hdmi->core + MV310_DOWNSAMPLE);
-	writel(0, hdmi->core + MV310_DATA_ALIGN);
+	/* VDP INTF_HDMI_CTRL outputs native (G,B,R) order; DMUX stays 0x88 (hisiv100 SDK). */
+	writel(0x88, hdmi->core + MV310_VIDEO_DMUX);
+	if (yuv420 || yuv444) {
+		bool bt2020 = conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_YCC ||
+			      conn_state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB;
+
+		writel(((0xc0 | (bt2020 ? 2 : 1)) << 4) | BIT(3) | BIT(0),
+		       hdmi->core + MV310_CSC);
+		writel(yuv420 ? 0x07 : 8, hdmi->core + MV310_DOWNSAMPLE);
+		writel(yuv420 ? 0x401 : 0, hdmi->core + MV310_DATA_ALIGN);
+	} else {
+		writel(0x880, hdmi->core + MV310_CSC);
+		writel(8, hdmi->core + MV310_DOWNSAMPLE);
+		writel(0, hdmi->core + MV310_DATA_ALIGN);
+	}
 	mv310_update(hdmi->core, MV310_TIMING_GEN, BIT(0), 0);
 	writel(0, hdmi->core + MV310_VIDEO_BLANK);
 	writel(rate > 340000000 ? BIT(0) | BIT(1) : 0,
 	       hdmi->core + MV310_ENCODER);
-	writel(connector->display_info.is_hdmi ? BIT(0) | BIT(2) : 0,
+	writel(connector->display_info.is_hdmi ?
+	       (BIT(0) | BIT(2) | (bpc > 8 ? BIT(1) : 0)) : 0,
 	       hdmi->core + MV310_AVMIXER);
 	writel(0, hdmi->core + MV310_AVMUTE);
 	/* Data reset after configuring the video path, minimum 80 us settling. */
@@ -826,7 +1099,8 @@ static void mv310_pre_enable(struct drm_bridge *bridge,
 	udelay(5);
 	writel(0, hdmi->core + MV310_PWD_RESET);
 	/* Enable clock detection after reset; otherwise the packer stays blank. */
-	writel(BIT(2) | BIT(4), hdmi->core + MV310_PACK_FIFO);
+	writel(BIT(2) | BIT(4) | (bpc == 10 ? 1 : 0),
+	       hdmi->core + MV310_PACK_FIFO);
 	usleep_range(1000, 2000);
 	ret = mv310_scdc_configure(hdmi, &connector->display_info, rate);
 	if (ret)
@@ -843,6 +1117,7 @@ error:
 	}
 	dev_err(hdmi->dev, "HDMI modeset preparation failed: %d\n", ret);
 	mutex_unlock(&hdmi->lock);
+	}
 }
 
 static void mv310_enable(struct drm_bridge *bridge,
@@ -871,7 +1146,10 @@ static void mv310_enable(struct drm_bridge *bridge,
 	ret = readl_poll_timeout(hdmi->core + MV310_PACK_FIFO_ST, status,
 				 status & BIT(0), 1000, 20000);
 	if (ret) {
-		dev_err(hdmi->dev, "TMDS clock did not stabilize: %d\n", ret);
+		dev_err(hdmi->dev, "TMDS clock did not stabilize: %d (st=0x%x fifo=0x%x align=0x%x phy_st=0x%x)\n",
+			ret, status, readl(hdmi->core + MV310_PACK_FIFO),
+			readl(hdmi->core + MV310_DATA_ALIGN),
+			readl(hdmi->phy + MV310_PHY_STATUS));
 		mv310_phy_off(hdmi);
 		goto out;
 	}
@@ -1007,6 +1285,7 @@ static int mv310_probe(struct platform_device *pdev)
 	hdmi->audio.lock = &hdmi->lock;
 	hdmi->audio.data = hdmi;
 	hdmi->audio.spdif = hdmi->gk6323;
+	hdmi->audio.extended = true;
 	hdmi->audio.program = mv310_audio_program;
 	hdmi->audio.stop = mv310_audio_stop;
 	INIT_DELAYED_WORK(&hdmi->hpd_work, mv310_hpd_work);
@@ -1014,6 +1293,9 @@ static int mv310_probe(struct platform_device *pdev)
 	hdmi->irq = platform_get_irq_byname_optional(pdev, "aon");
 	if (hdmi->irq < 0 && hdmi->irq != -ENXIO)
 		return dev_err_probe(dev, hdmi->irq, "failed to get AON IRQ\n");
+	hdmi->cec_irq = platform_get_irq_byname_optional(pdev, "cec");
+	if (hdmi->cec_irq < 0 && hdmi->cec_irq != -ENXIO)
+		return dev_err_probe(dev, hdmi->cec_irq, "failed to get CEC IRQ\n");
 	hdmi->core = devm_platform_ioremap_resource_byname(pdev, "core");
 	if (IS_ERR(hdmi->core))
 		return PTR_ERR(hdmi->core);
@@ -1025,12 +1307,18 @@ static int mv310_probe(struct platform_device *pdev)
 	ret = devm_clk_bulk_get(dev, ARRAY_SIZE(hdmi->clocks), hdmi->clocks);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to get HDMI clocks\n");
+	hdmi->cec_clk = devm_clk_get_optional(dev, "cec");
+	if (IS_ERR(hdmi->cec_clk))
+		return dev_err_probe(dev, PTR_ERR(hdmi->cec_clk), "failed to get CEC clock\n");
 	for (i = 0; i < ARRAY_SIZE(hdmi->resets); i++)
 		hdmi->resets[i].id = mv310_reset_names[i];
 	ret = devm_reset_control_bulk_get_exclusive(dev, ARRAY_SIZE(hdmi->resets),
 						   hdmi->resets);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to get HDMI resets\n");
+	hdmi->cec_reset = devm_reset_control_get_optional_exclusive(dev, "cec");
+	if (IS_ERR(hdmi->cec_reset))
+		return dev_err_probe(dev, PTR_ERR(hdmi->cec_reset), "failed to get CEC reset\n");
 	hdmi->sysctrl = syscon_regmap_lookup_by_phandle(dev->of_node,
 						       "hisilicon,sysctrl");
 	if (IS_ERR(hdmi->sysctrl))
@@ -1068,8 +1356,11 @@ static int mv310_probe(struct platform_device *pdev)
 			   DRM_BRIDGE_OP_HPD | DRM_BRIDGE_OP_HDMI;
 	hdmi->bridge.vendor = hdmi->gk6323 ? "GOKE" : "HISI";
 	hdmi->bridge.product = hdmi->gk6323 ? "GK6323V100C HDMI" : "Hi3798MV310 HDMI";
-	hdmi->bridge.supported_formats = BIT(HDMI_COLORSPACE_RGB);
-	hdmi->bridge.max_bpc = 8;
+	hdmi->bridge.supported_formats = BIT(HDMI_COLORSPACE_RGB) |
+					 BIT(HDMI_COLORSPACE_YUV444) |
+					 BIT(HDMI_COLORSPACE_YUV420);
+	hdmi->bridge.ycbcr_420_allowed = true;
+	hdmi->bridge.max_bpc = 10;
 	platform_set_drvdata(pdev, hdmi);
 	ret = devm_drm_bridge_add(dev, &hdmi->bridge);
 	if (ret)
@@ -1077,7 +1368,37 @@ static int mv310_probe(struct platform_device *pdev)
 	ret = histb_audio_register(dev, &hdmi->audio);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register HDMI codec\n");
-	dev_info(dev, "registered hisiv100 HDMI RGB8 bridge (%s HPD), sink %s\n",
+#if IS_REACHABLE(CONFIG_CEC_CORE)
+	hdmi->cec_adap = cec_allocate_adapter(&gk6323_cec_ops, hdmi,
+					      hdmi->gk6323 ? "gk6323-cec" : "mv310-cec",
+					      CEC_CAP_DEFAULTS, 1);
+	if (IS_ERR(hdmi->cec_adap)) {
+		dev_warn(dev, "CEC adapter alloc failed: %ld\n",
+			 PTR_ERR(hdmi->cec_adap));
+		hdmi->cec_adap = NULL;
+	} else {
+		if (hdmi->cec_irq >= 0 && hdmi->cec_irq != hdmi->irq) {
+			/*
+			 * On MV310, AON HPD interrupts are delivered on the
+			 * hdmi_cec SPI (147) rather than hdmi (88); share
+			 * mv310_irq so both HPD and CEC events are serviced.
+			 */
+			ret = devm_request_irq(dev, hdmi->cec_irq, mv310_irq,
+					       IRQF_SHARED,
+					       hdmi->gk6323 ? "gk6323-cec" : "mv310-cec",
+					       hdmi);
+			if (ret)
+				dev_warn(dev, "CEC IRQ request failed: %d\n", ret);
+		}
+		ret = cec_register_adapter(hdmi->cec_adap, dev);
+		if (ret) {
+			dev_warn(dev, "CEC register failed: %d\n", ret);
+			cec_delete_adapter(hdmi->cec_adap);
+			hdmi->cec_adap = NULL;
+		}
+	}
+#endif
+	dev_info(dev, "registered hisiv100 HDMI bridge (%s HPD, YUV420/HDR/CEC), sink %s\n",
 		 hdmi->irq >= 0 ? "AON IRQ" : "polled",
 		 mv310_connected(hdmi) ? "connected" : "disconnected");
 	return 0;
@@ -1087,6 +1408,10 @@ static void mv310_remove(struct platform_device *pdev)
 {
 	struct mv310_hdmi *hdmi = platform_get_drvdata(pdev);
 
+#if IS_REACHABLE(CONFIG_CEC_CORE)
+	if (hdmi->cec_adap)
+		cec_unregister_adapter(hdmi->cec_adap);
+#endif
 	histb_audio_unregister(&hdmi->audio);
 	mv310_hpd_disable(&hdmi->bridge);
 	cancel_delayed_work_sync(&hdmi->hpd_work);
