@@ -53,6 +53,8 @@
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
+
+#include "mso9385-hdrip-lut.h"
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_device.h>
@@ -96,8 +98,11 @@
 #define SC_BK23_OFF		0x4600
 #define SC_BK2F_OFF		0x5e00
 #define SC_BK50_OFF		0xa000
+#define SC_BK67_OFF		0xce00
 #define SC_BK6A_OFF		0xd400
 #define SC_BK6B_OFF		0xd600
+#define SC_BK7A_OFF		0xf400
+#define SC_BK7B_OFF		0xf600
 
 /* Sub-bank byte offsets inside HDMITX window (0x1f2e5400, size 0xe00) */
 #define HDMITX_MISC_OFF		0x0000	/* 0x172a (0x1f2e5400) */
@@ -119,9 +124,13 @@
 #define CLKGEN0_MVOP_DC0	0x4c
 #define  CLKGEN0_DC0_GATE	BIT(0)
 #define  CLKGEN0_DC0_SYNTH	0x0004
+#define  CLKGEN0_DC0_320M	0x0008
+#define  CLKGEN0_DC0_345M	0x0010
 #define CLKGEN0_MVOP_SRAM	0x4f
 #define CLKGEN0_FICLK		0x51
 #define  CLKGEN0_FICLK_F2_MASK	GENMASK(11, 10)
+#define CLKGEN0_FCLK		0x52
+#define  CLKGEN0_FCLK_345M	0x0400
 #define CLKGEN0_ODCLK		0x53
 #define CLKGEN0_ODCLK_420	0x54
 #define CLKGEN0_SYNTH_55	0x55
@@ -187,12 +196,18 @@
 #define MVOP_VSIZE		0x26
 #define MVOP_LOAD_REG		0x27
 #define  MVOP_LOAD_PULSE	BIT(0)
+#define  MVOP_LOAD_TILE_16X32	BIT(1)
 #define  MVOP_LOAD_FORCE	BIT(4)
 #define MVOP_CTRL_28		0x28
+#define  MVOP_CTRL_28_TILE_32X32 BIT(5)
+#define  MVOP_CTRL_28_EVD_32X16	BIT(7)
 #define MVOP_DC_CTRL		0x30
 #define  MVOP_DC_MUTE		BIT(2)
 #define  MVOP_DC_INIT		BIT(3)
 #define  MVOP_DC_MIU_MASK	BIT(6)
+#define MVOP_EVD_10B		0x39
+#define  MVOP_EVD_10B_Y		BIT(9)
+#define  MVOP_EVD_10B_UV	BIT(10)
 #define MVOP_INIT_3B		0x3b
 #define  MVOP_INIT_3B_DEF	0x00f8
 #define  MVOP_INIT_3B_HS	BIT(12)
@@ -202,6 +217,16 @@
 #define  MVOP_XC_SYNC_HS	BIT(0)
 #define  MVOP_XC_SYNC_TIMING	GENMASK(2, 1)
 #define MVOP_OUT_FMT		0x3f
+#define  MVOP_OUT_10B_MASK	GENMASK(11, 9)
+#define  MVOP_OUT_10B_EN	(BIT(9) | BIT(10))
+#define MVOP_EVD_LSB_CTRL	0x47
+#define  MVOP_EVD_LSB_MASK	GENMASK(1, 0)
+#define  MVOP_EVD_LSB_10B	0x0000
+#define  MVOP_EVD_LSB_8B	0x0002
+#define MVOP_Y_LSB_LO		0x4a
+#define MVOP_Y_LSB_HI		0x4b
+#define MVOP_UV_LSB_LO		0x4c
+#define MVOP_UV_LSB_HI		0x4d
 #define MVOP_STRIDE_PX		0x52
 #define MVOP_4K2P_CTRL		0x53
 #define  MVOP_4K2P_EN		BIT(1)
@@ -362,6 +387,8 @@
 #define SC_BK01_CAP_HSTR	0x05
 #define SC_BK01_CAP_VSIZE	0x06
 #define SC_BK01_CAP_HSIZE	0x07
+#define  SC_BK01_CAP_2P_EN	BIT(15)
+#define SC_BK01_2P_CTRL		0x61
 
 /* SC_BK02: IP2 pre-scaling, handshake & R2Y CSC bypass */
 #define SC_BK02_CSC_CTRL	0x01
@@ -480,6 +507,52 @@
 #define SC_BK6B_REG_01		0x01
 #define SC_BK6B_REG_20		0x20
 
+/* SC_BK67: XC AutoDownload DMA controller (client 0 = HDRIP EOTF/OETF/TMO) */
+#define SC_BK67_HDR_TRIG	0x28	/* BIT(0): fire on next VSync */
+#define SC_BK67_HDR_BASE_LO	0x29	/* miu_addr[20:5] */
+#define SC_BK67_HDR_BASE_HI	0x2a	/* [10:0] = miu_addr[31:21] */
+#define SC_BK67_HDR_DEPTH	0x2b	/* entry count (32 bytes/entry) */
+#define SC_BK67_HDR_REQ_LEN	0x2c	/* burst request length (64) */
+#define SC_BK67_MIU_SEL		0x38	/* 0 = MIU0 */
+#define MSO9385_HDRIP_ADL_ENTRIES	1024
+#define MSO9385_HDRIP_ADL_BYTES		(MSO9385_HDRIP_ADL_ENTRIES * 32)
+
+/* CLKGEN1 (0x100a, 0x1f201400) - Video HDRIP clock gates */
+#define CLKGEN1_HDR_25		0x25	/* BIT(4)=0 ungates HDRIP clock */
+#define CLKGEN1_HDR_43		0x43	/* BIT(0)=0 ungates HDRIP sub-clock 0 */
+#define CLKGEN1_HDR_44		0x44	/* BIT(0)=0 ungates HDRIP sub-clock 1 */
+#define CLKGEN1_HDR_46		0x46	/* BIT(0)=0 ungates HDRIP sub-clock 2 */
+
+/* SC_BK7A: C2P Video-Layer HDRIP B01 (Y2R -> EOTF -> Gamut -> OETF -> R2Y) & Dither */
+#define SC_BK7A_B01_BYPASS	0x01	/* 0x00fd = bypass all, 0x0080 = B01 active / B02 bypass */
+#define SC_BK7A_FMT_CTRL	0x07	/* EOTF/OETF mode, gamut shift [11:10], R2Y shift [13:12] */
+#define SC_BK7A_Y2R_C11		0x08	/* 0x08..0x10: 3x3 signed Q13 YUV->RGB (Y,Cb,Cr cols) */
+#define SC_BK7A_Y2R_OFF0_LO	0x11	/* 0x11..0x16: 3x 32-bit precomputed input offsets */
+#define SC_BK7A_Y2R_CLIP0	0x17	/* 0x17..0x1c: Y2R range clamp registers */
+#define SC_BK7A_GM_C11		0x20	/* 0x20..0x28: 3x3 signed Q14 Gamut */
+#define SC_BK7A_R2Y_C11		0x29	/* 0x29..0x31: 3x3 signed Q13 RGB->YCbCr */
+#define SC_BK7A_R2Y_CFG		0x32	/* BIT(0)=0 normal output CSC */
+#define SC_BK7A_OETF_SEG_BASE	0x36	/* 0x36..0x5b: piecewise OETF segments */
+#define SC_BK7A_TMO_BYPASS	0x5d	/* 0x000f = bypass B02 TMO, 0x000c = I/S TMO active */
+#define SC_BK7A_ADL_SRAM_EN	0x70	/* BIT(15) + clear BIT(0)=EOTF BIT(1)=TMO BIT(2)=OETF */
+#define SC_BK7A_ADL_SRAM_MODE	0x71	/* clear BIT(15), set 0x0003 */
+#define SC_BK7A_B02_CTRL_72	0x72	/* [1:0]=0 when B02 TMO active */
+#define SC_BK7A_PATH_79		0x79	/* [15:12,10:8]=0x2000 routes SC0 through HDRIP */
+#define SC_BK7A_PATH_7A		0x7a	/* [15:12]=0xf000 HDRIP route enable */
+#define SC_BK7A_DITHER_CFG	0x7b	/* BIT(7)=HDRIP route, [11:10]=2 scaler 8-bit dither */
+#define SC_BK7A_DITHER_EN	0x7c	/* BIT(1)=1 enables scaler dither */
+#define SC_BK7A_PATH_7E		0x7e	/* BIT(0)=0 HDRIP active */
+
+/* SC_BK7B: C2P Video-Layer HDRIP B04 */
+#define SC_BK7B_B04_BYPASS	0x01	/* 0x007e = bypass all */
+
+enum mso9385_hdrip_mode {
+	MSO9385_HDRIP_BYPASS = 0,
+	MSO9385_HDRIP_HDR10_TO_SDR,
+	MSO9385_HDRIP_HLG_TO_SDR,
+	MSO9385_HDRIP_SDR_TO_HDR10,
+};
+
 /* HDMITX_HDR / DRM InfoFrame bank (0x1738, 0x1f2e7000) */
 #define HDMITX_HDR_CTRL		0x00
 #define  HDMITX_HDR_CTRL_EN	BIT(0)
@@ -506,6 +579,7 @@
 #define  HDMITX_PKT_DC_MASK	0xc0
 #define  HDMITX_PKT_DC_8BIT	0x00
 #define  HDMITX_PKT_DC_10BIT	0x40
+#define  HDMITX_PKT_DC_12BIT	0x80
 #define  HDMITX_PKT_FIFO_RST	BIT(10)
 #define HDMITX_PKT_EN		0x01
 #define  HDMITX_PKT_EN_AVI	BIT(2)
@@ -517,6 +591,7 @@
 #define  HDMITX_GCP_CLEAR_AVMUTE_CYCLIC	0x2d
 #define HDMITX_PKT_GCP_DEPTH	0x04
 #define  HDMITX_GCP_CD_30	5
+#define  HDMITX_GCP_CD_36	6
 #define HDMITX_PKT_CTS_LO	0x05
 #define HDMITX_PKT_CTS_HI	0x06	/* [3:0]=CTS[19:16], [11:8]=N[19:16] */
 #define HDMITX_PKT_ACR_N_LO	0x07
@@ -548,6 +623,8 @@
 #define HDMITX_AUD_MEAS_HT	0x16
 #define HDMITX_AUD_YUV422	0x17
 #define  HDMITX_AUD_YUV422_EN	BIT(15)
+#define HDMITX_AUD_LANE_1C	0x1c
+#define HDMITX_AUD_LANE_1D	0x1d
 #define HDMITX_AUD_CSC_CTRL	0x20
 #define  HDMITX_AUD_CSC_EN	BIT(0)
 #define HDMITX_AUD_CSC_C11	0x21	/* 0x21..0x29: 3x3 13-bit signed matrix */
@@ -610,6 +687,7 @@
 #define  HDMITX_AUD_SRC_MASK	0x0300
 #define  HDMITX_AUD_SRC_I2S	0x0000
 #define  HDMITX_AUD_SRC_SPDIF	0x0100
+#define  HDMITX_AUD_SRC_HBR	0x0300
 #define HDMITX_HDCP_CS0		0x0a
 #define HDMITX_HDCP_CS1		0x0b
 #define HDMITX_HDCP_CS2		0x0c
@@ -668,6 +746,19 @@ struct mso9385_plane {
 	u8 cur_alpha;
 };
 
+struct mso9385_v0_plane_state {
+	struct drm_plane_state base;
+	u8 hdr_mode;
+	u16 tmo_source_nits;
+	u16 tmo_target_nits;
+};
+
+static inline struct mso9385_v0_plane_state *
+to_mso9385_v0_state(struct drm_plane_state *state)
+{
+	return container_of(state, struct mso9385_v0_plane_state, base);
+}
+
 struct mso9385_video_plane {
 	struct drm_plane base;
 	struct mso9385_gop *gop;
@@ -675,12 +766,18 @@ struct mso9385_video_plane {
 	bool active;
 	dma_addr_t cur_y_addr;
 	dma_addr_t cur_uv_addr;
+	dma_addr_t cur_y_lsb_addr;
+	dma_addr_t cur_uv_lsb_addr;
+	u64 cur_modifier;
 	u32 cur_pitch;
 	u32 cur_fourcc;
 	u16 cur_src_w, cur_src_h;
 	u16 cur_x1, cur_y1, cur_x2, cur_y2;
 	u16 cur_h_crop;
 	u8 cur_encoding, cur_range, cur_output_encoding;
+	u8 cur_hdr_mode;
+	u16 cur_tmo_source_nits;
+	u16 cur_tmo_target_nits;
 };
 
 struct mso9385_ddc {
@@ -727,12 +824,29 @@ struct mso9385_audio {
 	bool tx_active;
 	bool tx_muted;
 	bool tx_nonpcm;
+	bool tx_hbr;
 	unsigned int tx_rate;
 	unsigned int tx_channels;
 	u8 tx_cs0;
 	u8 tx_cs3;
 };
 #endif
+
+#define MSO9385_DV_META_MIN_LEN	71
+#define MSO9385_DV_META_MAX_LEN	1023
+
+struct mso9385_crtc_state {
+	struct drm_crtc_state base;
+	struct drm_property_blob *dv_metadata;
+	bool dv;
+	u8 dv_hdmi_mode;
+};
+
+static inline struct mso9385_crtc_state *
+to_mso9385_crtc_state(struct drm_crtc_state *state)
+{
+	return container_of(state, struct mso9385_crtc_state, base);
+}
 
 struct mso9385_gop_hdr {
 	u8 eotf;
@@ -764,6 +878,7 @@ struct mso9385_gop {
 	void __iomem *gop_base;
 	void __iomem *sc_base;
 	void __iomem *clk_base;
+	void __iomem *clk1_base;
 	void __iomem *clk2_base;
 	void __iomem *lpll_base;
 	void __iomem *chiptop_base;
@@ -771,13 +886,24 @@ struct mso9385_gop {
 	void __iomem *sc_pll_base;
 	void __iomem *dac_pll_base;
 	void __iomem *hdmitx_base;
+	void __iomem *hdmitx_efuse_base;
 	void __iomem *mvop_base;
 	void __iomem *ipmux_base;
 	void __iomem *hdmitx_hdr_base;
 	void __iomem *gop_cfd_base;
 	void __iomem *gop_cfd_clk_base;
 	void __iomem *gop_cfd_fmt_base;
+	struct drm_property *dv_metadata_prop;
+	struct drm_property *v0_hdr_mode_prop;
+	struct drm_property *v0_tmo_src_nits_prop;
+	struct drm_property *v0_tmo_dst_nits_prop;
 	struct mso9385_gop_hdr hdr;
+	bool has_hdrip;
+	void *hdrip_adl_va;
+	dma_addr_t hdrip_adl_dma;
+	u8 hdrip_mode;
+	u16 hdrip_tmo_src_nits;
+	u16 hdrip_tmo_dst_nits;
 	void __iomem *aud_mad_base;
 	void __iomem *aud_clk_base;
 
@@ -794,6 +920,7 @@ struct mso9385_gop {
 	int vsync_irq;
 	bool vblank_enabled;
 	bool vsync_irq_broken;
+	u8 vsync_stuck_cnt;
 
 	u16 hs_pipe;
 	bool rgb332_loaded;
@@ -1041,8 +1168,11 @@ static const s16 mso9385_r2y_2020[] = { 450, -414, -36, 231, 596, 52, -126, -324
 static const s16 *mso9385_gop_r2y(const struct drm_connector_state *state,
 				  const struct drm_display_mode *mode)
 {
-	if (state->hdmi.output_format == HDMI_COLORSPACE_RGB)
+	if (state->hdmi.output_format == HDMI_COLORSPACE_RGB) {
+		if (state->colorspace == DRM_MODE_COLORIMETRY_BT2020_RGB)
+			return mso9385_r2y_2020;
 		return NULL;
+	}
 
 	switch (state->colorspace) {
 	case DRM_MODE_COLORIMETRY_SMPTE_170M_YCC:
@@ -1553,6 +1683,7 @@ static void mso9385_gop_hw_init(struct mso9385_gop *gop,
 
 	/* Configure Scaler OP0 OSD blend & per-pixel new alpha mode */
 	riu_update_bits(sc_bk00, SC_BK00_GOP_CTRL, 0xff00, 0x0000);
+	riu_write(sc_bk2f, SC_BK2F_FRAME_COLOR_U, 0x0080);
 	riu_write(sc_bk2f, SC_BK2F_FRAME_COLOR_YUV, SC_BK2F_YUV_BLACK);
 	riu_write(sc_bk2f, SC_BK2F_FRAME_COLOR_EN, 0x0000);
 	/* Keep MUX0..MUX3 mode bits; planes toggle their enable bits */
@@ -1591,6 +1722,13 @@ static const struct mso9385_csc_coeff csc_yuv_lim_to_rgb_full_601 = {
 	       0x0000, 0x04ac, 0x0812 },
 };
 
+static const struct mso9385_csc_coeff csc_yuv_lim_to_rgb_full_2020 = {
+	.ctrl = 0x001b,
+	.c = { 0x06b7, 0x04ac, 0x0000,
+	       0x1d66, 0x04ac, 0x1f40,
+	       0x0000, 0x04ac, 0x0891 },
+};
+
 static const struct mso9385_csc_coeff csc_yuv_lim_to_rgb_lim_709 = {
 	.ctrl = 0x504b,
 	.c = { 0x0565, 0x036d, 0x0000,
@@ -1605,6 +1743,19 @@ static const struct mso9385_csc_coeff csc_yuv_lim_to_rgb_lim_601 = {
 	       0x0000, 0x036d, 0x0610 },
 };
 
+static const struct mso9385_csc_coeff csc_yuv_lim_to_rgb_lim_2020 = {
+	.ctrl = 0x504b,
+	.c = { 0x0509, 0x036d, 0x0000,
+	       0x1e0c, 0x036d, 0x1f70,
+	       0x0000, 0x036d, 0x066d },
+};
+
+static bool mso9385_hdmi_is_hdmi(const struct mso9385_gop *gop)
+{
+	return gop->connector.edid_blob_ptr ?
+	       gop->connector.display_info.is_hdmi : true;
+}
+
 static void mso9385_hdmi_set_csc(struct mso9385_gop *gop,
 				 const struct drm_connector_state *conn_state,
 				 const struct drm_display_mode *mode)
@@ -1613,8 +1764,28 @@ static void mso9385_hdmi_set_csc(struct mso9385_gop *gop,
 	const struct mso9385_csc_coeff *m;
 	enum hdmi_colorspace fmt = conn_state->hdmi.output_format;
 	bool is_limited = conn_state->hdmi.is_limited_range;
-	bool is_hd = (mode->vdisplay >= 720);
+	bool is_hd, is_bt2020 = false;
 	unsigned int i;
+
+	switch (conn_state->colorspace) {
+	case DRM_MODE_COLORIMETRY_SMPTE_170M_YCC:
+	case DRM_MODE_COLORIMETRY_SYCC_601:
+	case DRM_MODE_COLORIMETRY_XVYCC_601:
+		is_hd = false;
+		break;
+	case DRM_MODE_COLORIMETRY_BT709_YCC:
+	case DRM_MODE_COLORIMETRY_XVYCC_709:
+		is_hd = true;
+		break;
+	case DRM_MODE_COLORIMETRY_BT2020_RGB:
+	case DRM_MODE_COLORIMETRY_BT2020_YCC:
+		is_hd = true;
+		is_bt2020 = true;
+		break;
+	default:
+		is_hd = (mode->vdisplay >= 720);
+		break;
+	}
 
 	/* YUV 4:2:2 downsampler control */
 	riu_update_bits(aud, HDMITX_AUD_YUV422, HDMITX_AUD_YUV422_EN,
@@ -1627,11 +1798,13 @@ static void mso9385_hdmi_set_csc(struct mso9385_gop *gop,
 	}
 
 	if (is_limited)
-		m = is_hd ? &csc_yuv_lim_to_rgb_lim_709 :
-			    &csc_yuv_lim_to_rgb_lim_601;
+		m = is_bt2020 ? &csc_yuv_lim_to_rgb_lim_2020 :
+		    is_hd     ? &csc_yuv_lim_to_rgb_lim_709 :
+				&csc_yuv_lim_to_rgb_lim_601;
 	else
-		m = is_hd ? &csc_yuv_lim_to_rgb_full_709 :
-			    &csc_yuv_lim_to_rgb_full_601;
+		m = is_bt2020 ? &csc_yuv_lim_to_rgb_full_2020 :
+		    is_hd     ? &csc_yuv_lim_to_rgb_full_709 :
+				&csc_yuv_lim_to_rgb_full_601;
 
 	riu_update_bits(aud, HDMITX_AUD_CSC_CTRL, 0x7fff, m->ctrl & ~HDMITX_AUD_CSC_EN);
 	for (i = 0; i < 9; i++)
@@ -1642,10 +1815,18 @@ static void mso9385_hdmi_set_csc(struct mso9385_gop *gop,
 
 static void mso9385_hdmi_set_tmds_on(struct mso9385_gop *gop, bool on)
 {
+	void __iomem *aud = gop->hdmitx_base + HDMITX_AUD_OFF;
 	void __iomem *atop = gop->hdmitx_base + HDMITX_ATOP_OFF;
 	void __iomem *hdcp = gop->hdmitx_base + HDMITX_HDCP_OFF;
 
 	if (on) {
+		/*
+		 * utpa2k MHal_HDMITx_SetTMDSOnOff(bRBChannelSwap=0, bTMDSOn=1):
+		 * LANE_1C/1D = 0x0301/0x0604 swaps TMDS R/B (and Y/C in YUV420);
+		 * normal channel order requires 0x0000.
+		 */
+		riu_update_bits(aud, HDMITX_AUD_LANE_1C, 0x0707, 0x0000);
+		riu_update_bits(aud, HDMITX_AUD_LANE_1D, 0x0707, 0x0000);
 		riu_update_bits(atop, HDMITX_ATOP_RST, BIT(3), BIT(3));
 		riu_update_bits(atop, HDMITX_ATOP_RST, BIT(3), 0);
 		riu_update_bits(atop, HDMITX_ATOP_TMDS_39, 0x0fff, 0x0000);
@@ -1656,7 +1837,9 @@ static void mso9385_hdmi_set_tmds_on(struct mso9385_gop *gop, bool on)
 		msleep(10);
 		riu_update_bits(hdcp, HDMITX_HDCP_CTRL_05, BIT(0), 0);
 	} else {
-		riu_update_bits(atop, HDMITX_ATOP_TMDS_39, 0x0fff, 0x0fff);
+		riu_update_bits(aud, HDMITX_AUD_LANE_1C, 0x0707, 0x0000);
+		riu_update_bits(aud, HDMITX_AUD_LANE_1D, 0x0707, 0x0000);
+		riu_update_bits(atop, HDMITX_ATOP_TMDS_39, 0xffff, 0xffff);
 		riu_update_bits(atop, HDMITX_ATOP_TMDS_2E, 0x0800, 0x0000);
 		riu_update_bits(atop, HDMITX_ATOP_TMDS_2F, 0x0700, 0x0000);
 	}
@@ -1732,6 +1915,18 @@ mso9385_pixel_clock(const struct drm_display_mode *mode)
 	return clock;
 }
 
+static u8 mso9385_hdmi_dc_bpc(const struct drm_connector_state *conn_state)
+{
+	/* HDMI YCbCr 4:2:2 transmits 8/10/12-bit at 1x pixel clock (no DC packing) */
+	if (conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV422)
+		return 8;
+	if (conn_state->hdmi.output_bpc == 12)
+		return 12;
+	if (conn_state->hdmi.output_bpc == 10)
+		return 10;
+	return 8;
+}
+
 static void mso9385_hdmi_program_clocks(struct mso9385_gop *gop,
 					const struct drm_display_mode *mode,
 					const struct drm_connector_state *conn_state,
@@ -1745,9 +1940,7 @@ static void mso9385_hdmi_program_clocks(struct mso9385_gop *gop,
 	bool is_420 = (conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV420);
 	bool is_interlace = !!(mode->flags & DRM_MODE_FLAG_INTERLACE);
 	bool is_dblclk = !!(mode->flags & DRM_MODE_FLAG_DBLCLK);
-	/* HDMI YCbCr 4:2:2 transmits 8/10/12-bit at 1x pixel clock (no DC packing) */
-	bool is_dc_10bit = (conn_state->hdmi.output_bpc == 10 &&
-			    conn_state->hdmi.output_format != HDMI_COLORSPACE_YUV422);
+	u8 dc_bpc = mso9385_hdmi_dc_bpc(conn_state);
 	/*
 	 * Hardware P2I (SC_BK6B) runs SC0/VOP at full progressive frame rate
 	 * (2x field clock) while HDMITx outputs interlaced fields at 1x clock
@@ -1824,15 +2017,18 @@ static void mso9385_hdmi_program_clocks(struct mso9385_gop *gop,
 	if (tx_pixel_hz <= 45000000ULL) {
 		reg58_val = 0x000c;
 		reg5a_val = 0x000c;
-		div70_val = is_dc_10bit ? 0x0738 : 0x0c6c;
+		div70_val = dc_bpc == 12 ? 0x0938 :
+			    dc_bpc == 10 ? 0x0738 : 0x0c6c;
 	} else if (tx_pixel_hz <= 105000000ULL) {
 		reg58_val = 0x0008;
 		reg5a_val = 0x000c;
-		div70_val = is_dc_10bit ? 0x2334 : 0x2464;
+		div70_val = dc_bpc == 12 ? 0x2534 :
+			    dc_bpc == 10 ? 0x2334 : 0x2464;
 	} else if (tx_pixel_hz <= 170000000ULL) {
 		reg58_val = 0x0004;
 		reg5a_val = 0x000c;
-		div70_val = is_dc_10bit ? 0x7030 : 0x6060;
+		div70_val = dc_bpc == 12 ? 0x6130 :
+			    dc_bpc == 10 ? 0x7030 : 0x6060;
 	} else if (tx_pixel_hz <= 340000000ULL) {
 		reg58_val = 0x0008;
 		reg5a_val = 0x0008;
@@ -1849,7 +2045,11 @@ static void mso9385_hdmi_program_clocks(struct mso9385_gop *gop,
 	riu_update_bits(gop->clk_base, CLKGEN0_REG_0A, 0x001c, reg0a_val);
 	riu_update_bits(gop->clk_base, CLKGEN0_TX_CLK_58, 0x1d0c, reg58_val);
 	riu_update_bits(gop->clk_base, CLKGEN0_TX_CLK_5A, 0x001d, reg5a_val);
-	riu_update_bits(gop->clk_base, CLKGEN0_TX_CLK_5B, 0x0100, 0x0000);
+	riu_update_bits(gop->clk_base, CLKGEN0_TX_CLK_5B, 0x3d00,
+			is_4k ? 0x0400 : 0x0000);
+	if (is_4k)
+		riu_update_bits(gop->clk_base, CLKGEN0_FCLK, 0x1f00,
+				CLKGEN0_FCLK_345M);
 	riu_update_bits(gop->clk_base, CLKGEN0_SYNTH_55, 0x0100, 0x0000);
 	riu_update_bits(gop->clk_base, CLKGEN0_TX_CLK_5D, 0x1100, 0x0000);
 	riu_update_bits(gop->clk_base, CLKGEN0_TX_CLK_5E, 0x0001, 0x0000);
@@ -1866,13 +2066,26 @@ static void mso9385_hdmi_program_clocks(struct mso9385_gop *gop,
 		riu_write(gop->dac_pll_base, DAC_PLL_SYNTH_LO, synth & 0xffff);
 		riu_update_bits(gop->dac_pll_base, DAC_PLL_SYNTH_HI, 0x00ff,
 				(synth >> 16) & 0xff);
+		riu_write(gop->dac_div_base, DAC_DIV_70, 0x6060);
+		riu_write(gop->dac_div_base, DAC_DIV_56, 0x0000);
+		riu_update_bits(gop->dac_div_base, DAC_DIV_58, 0x000f, 0x0001);
+		riu_update_bits(gop->dac_div_base, DAC_DIV_5C, 0x0ff0, 0x0000);
+		riu_update_bits(gop->dac_div_base, DAC_DIV_5E, 0x00ff, 0x0000);
 		riu_update_bits(gop->dac_pll_base, DAC_PLL_2C, 0xf003,
-				is_dc_10bit ? 0x4001 : 0x5003);
+				dc_bpc == 12 ? 0x4000 :
+				dc_bpc == 10 ? 0x4001 :
+				(is_420 && sc_pixel_hz <= 340000000ULL) ? 0x5001 :
+				0x5003);
 	} else {
 		/* SC pixel PLL and TMDS/DAC PLL have independent deep-color ratios. */
 		u32 sc_div = sc_pixel_hz <= 45000000ULL ?
-			(is_dc_10bit ? 0x26666666 : 0x19999999) :
-			(is_dc_10bit ? 0x1bed61be : 0x253c8253);
+			(dc_bpc == 12 ? 0x20000000 :
+			 dc_bpc == 10 ? 0x26666666 : 0x19999999) :
+			(dc_bpc == 12 ? 0x1745d174 :
+			 dc_bpc == 10 ? 0x1bed61be : 0x253c8253);
+		bool dc12_1080p = (dc_bpc == 12 &&
+				   tx_pixel_hz > 105000000ULL &&
+				   tx_pixel_hz <= 170000000ULL);
 
 		riu_write(gop->sc_pll_base, SC_PLL_20, sc_div & 0xffff);
 		riu_write(gop->sc_pll_base, SC_PLL_22, sc_div >> 16);
@@ -1880,12 +2093,16 @@ static void mso9385_hdmi_program_clocks(struct mso9385_gop *gop,
 		riu_update_bits(gop->dac_pll_base, DAC_PLL_SYNTH_HI, 0x00ff,
 				(synth >> 16) & 0xff);
 		riu_write(gop->dac_div_base, DAC_DIV_70, div70_val);
-		riu_write(gop->dac_div_base, DAC_DIV_56, 0x0000);
+		riu_write(gop->dac_div_base, DAC_DIV_56,
+			  dc12_1080p ? 0x1080 : 0x0000);
 		riu_update_bits(gop->dac_div_base, DAC_DIV_58, 0x000f, 0x0001);
-		riu_update_bits(gop->dac_div_base, DAC_DIV_5C, 0x0ff0, 0x0000);
-		riu_update_bits(gop->dac_div_base, DAC_DIV_5E, 0x00ff, 0x0000);
+		riu_update_bits(gop->dac_div_base, DAC_DIV_5C, 0x0ff0,
+				dc12_1080p ? 0x07a0 : 0x0000);
+		riu_update_bits(gop->dac_div_base, DAC_DIV_5E, 0x00ff,
+				dc12_1080p ? 0x0077 : 0x0000);
 		riu_update_bits(gop->dac_pll_base, DAC_PLL_2C, 0xf003,
-				is_dc_10bit ? 0x4001 : 0x5001);
+				dc_bpc == 12 ? 0x4000 :
+				dc_bpc == 10 ? 0x4001 : 0x5001);
 	}
 
 	*out_synth = synth;
@@ -1972,7 +2189,8 @@ static int mso9385_hdmi_set_scdc(struct mso9385_gop *gop, bool high)
 	void __iomem *atop = gop->hdmitx_base + HDMITX_ATOP_OFF;
 	void __iomem *misc = gop->hdmitx_base + HDMITX_MISC_OFF;
 	u8 config = high ? SCDC_TMDS_BIT_CLOCK_RATIO_BY_40 | SCDC_SCRAMBLING_ENABLE : 0;
-	int ret;
+	u8 rb = 0;
+	int attempt, ret = 0;
 
 	riu_update_bits(atop, HDMITX_ATOP_CLK_RATIO, HDMITX_ATOP_RATIO_1_40,
 			high ? HDMITX_ATOP_RATIO_1_40 : 0);
@@ -1981,11 +2199,69 @@ static int mso9385_hdmi_set_scdc(struct mso9385_gop *gop, bool high)
 	if (!connector->display_info.hdmi.scdc.supported)
 		return high ? -EINVAL : 0;
 
-	ret = drm_scdc_writeb(connector->ddc, SCDC_TMDS_CONFIG, config);
-	if (!ret)
-		usleep_range(1000, 2000);
-	return ret;
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = drm_scdc_writeb(connector->ddc, SCDC_TMDS_CONFIG, config);
+		if (!ret) {
+			usleep_range(1000, 2000);
+			if (!drm_scdc_readb(connector->ddc, SCDC_TMDS_CONFIG, &rb) &&
+			    (rb & 0x03) == config)
+				return 0;
+			if (!high)
+				return 0;
+		}
+		msleep(10);
+	}
+
+	return high ? (ret ? ret : -EIO) : 0;
 }
+
+static void mso9385_hdmi_check_scdc_lock(struct mso9385_gop *gop)
+{
+	struct drm_connector *connector = &gop->connector;
+	u8 status = 0;
+	int i;
+
+	if (!connector->display_info.hdmi.scdc.supported)
+		return;
+
+	for (i = 0; i < 4; i++) {
+		msleep(20);
+		if (!drm_scdc_readb(connector->ddc, SCDC_SCRAMBLER_STATUS, &status) &&
+		    (status & SCDC_SCRAMBLING_STATUS))
+			return;
+	}
+	dev_warn_ratelimited(gop->drm.dev,
+			     "SCDC scrambler lock not reported (status=0x%02x)\n",
+			     status);
+}
+
+/*
+ * Factory eFUSE HDMI 2.0b (>340 MHz) TMDS drive calibration tables
+ * (utpa2k.ko MHal_HDMITx_SetVideoOutputMode, bank 0x1715[0x28..0x29]).
+ */
+static const u8 mso9385_hdmi20_clk_drv[16] = {
+	0x14, 0x13, 0x12, 0x11, 0x10, 0x0f, 0x0f, 0x0e,
+	0x38, 0x34, 0x30, 0x1d, 0x1b, 0x19, 0x17, 0x15,
+};
+
+static const u8 mso9385_hdmi20_dat_drv[16][16] = {
+	{ 0x38, 0x36, 0x34, 0x32, 0x30, 0x1e, 0x1d, 0x1c, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3e, 0x3b },
+	{ 0x3b, 0x38, 0x36, 0x34, 0x32, 0x30, 0x1f, 0x1e, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3d },
+	{ 0x3d, 0x3a, 0x38, 0x36, 0x34, 0x32, 0x31, 0x1f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f },
+	{ 0x3f, 0x3d, 0x3a, 0x38, 0x36, 0x34, 0x33, 0x31, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f },
+	{ 0x3f, 0x3f, 0x3c, 0x3a, 0x38, 0x36, 0x34, 0x33, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f },
+	{ 0x3f, 0x3f, 0x3f, 0x3c, 0x3a, 0x38, 0x36, 0x35, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f },
+	{ 0x3f, 0x3f, 0x3f, 0x3e, 0x3c, 0x3a, 0x38, 0x36, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f },
+	{ 0x3f, 0x3f, 0x3f, 0x3f, 0x3e, 0x3c, 0x3a, 0x38, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f },
+	{ 0x14, 0x13, 0x12, 0x11, 0x10, 0x0f, 0x0f, 0x0e, 0x38, 0x34, 0x30, 0x1d, 0x1b, 0x19, 0x17, 0x15 },
+	{ 0x17, 0x15, 0x14, 0x13, 0x12, 0x11, 0x10, 0x10, 0x3d, 0x38, 0x34, 0x31, 0x1e, 0x1c, 0x1a, 0x18 },
+	{ 0x19, 0x18, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, 0x3f, 0x3c, 0x38, 0x34, 0x31, 0x1f, 0x1d, 0x1b },
+	{ 0x1c, 0x1a, 0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x3f, 0x3f, 0x3c, 0x38, 0x35, 0x32, 0x1f, 0x1d },
+	{ 0x1e, 0x1c, 0x1b, 0x19, 0x18, 0x17, 0x16, 0x15, 0x3f, 0x3f, 0x3f, 0x3c, 0x38, 0x35, 0x32, 0x30 },
+	{ 0x31, 0x1f, 0x1d, 0x1b, 0x1a, 0x19, 0x18, 0x17, 0x3f, 0x3f, 0x3f, 0x3f, 0x3b, 0x38, 0x35, 0x33 },
+	{ 0x33, 0x31, 0x1f, 0x1d, 0x1c, 0x1b, 0x19, 0x18, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3b, 0x38, 0x35 },
+	{ 0x36, 0x33, 0x31, 0x30, 0x1e, 0x1d, 0x1b, 0x1a, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3e, 0x3b, 0x38 },
+};
 
 static void mso9385_hdmi_program_tx(struct mso9385_gop *gop,
 				    const struct drm_display_mode *mode,
@@ -1996,13 +2272,11 @@ static void mso9385_hdmi_program_tx(struct mso9385_gop *gop,
 	void __iomem *pkt = gop->hdmitx_base + HDMITX_PKT_OFF;
 	void __iomem *aud = gop->hdmitx_base + HDMITX_AUD_OFF;
 	void __iomem *atop = gop->hdmitx_base + HDMITX_ATOP_OFF;
-	const struct drm_display_info *info = &gop->connector.display_info;
-	bool is_hdmi = gop->connector.edid_blob_ptr ? info->is_hdmi : true;
+	bool is_hdmi = mso9385_hdmi_is_hdmi(gop);
 	bool is_420 = (conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV420);
 	bool is_interlace = !!(mode->flags & DRM_MODE_FLAG_INTERLACE);
 	bool is_dblclk = !!(mode->flags & DRM_MODE_FLAG_DBLCLK);
-	bool is_dc_10bit = (conn_state->hdmi.output_bpc == 10 &&
-			    conn_state->hdmi.output_format != HDMI_COLORSPACE_YUV422);
+	u8 dc_bpc = mso9385_hdmi_dc_bpc(conn_state);
 	u64 tmds_hz = conn_state->hdmi.tmds_char_rate;
 	u16 h_mul = is_dblclk ? 2 : 1;
 	u16 hdisplay = mode->hdisplay * h_mul;
@@ -2042,10 +2316,12 @@ static void mso9385_hdmi_program_tx(struct mso9385_gop *gop,
 	riu_update_bits(aud, HDMITX_AUD_CTRL_39, 0x00ff,
 			is_dblclk ? 0x008b : 0x00ac);
 
-	/* HDMI / DVI mode and Deep Color (8-bit vs 10-bit) */
+	/* HDMI / DVI mode and Deep Color (8-bit, 10-bit, or 12-bit) */
 	riu_update_bits(pkt, HDMITX_PKT_MODE, 0x00ff,
 			(is_hdmi ? HDMITX_PKT_MODE_HDMI : HDMITX_PKT_MODE_DVI) |
-			(is_dc_10bit ? HDMITX_PKT_DC_10BIT : HDMITX_PKT_DC_8BIT));
+			(dc_bpc == 12 ? HDMITX_PKT_DC_12BIT :
+			 dc_bpc == 10 ? HDMITX_PKT_DC_10BIT :
+					HDMITX_PKT_DC_8BIT));
 	riu_update_bits(pkt, HDMITX_PKT_EN, HDMITX_PKT_EN_MASTER,
 			is_hdmi ? HDMITX_PKT_EN_MASTER : 0);
 
@@ -2058,7 +2334,9 @@ static void mso9385_hdmi_program_tx(struct mso9385_gop *gop,
 	riu_update_bits(atop, HDMITX_ATOP_CTRL_26, 0x0100, 0x0000);
 	riu_update_bits(atop, HDMITX_ATOP_DRV_38, 0x0003, div);
 	riu_update_bits(atop, HDMITX_ATOP_DIV_44, 0x3000, (u16)div << 12);
-	riu_update_bits(atop, HDMITX_ATOP_DRV_3C, 0x3000, is_dc_10bit ? 0x1000 : 0x0000);
+	riu_update_bits(atop, HDMITX_ATOP_DRV_3C, 0x3000,
+			dc_bpc == 12 ? 0x2000 :
+			dc_bpc == 10 ? 0x1000 : 0x0000);
 
 	/* Clear pre-emphasis overrides */
 	riu_update_bits(atop, HDMITX_ATOP_DRV_35, 0x003f, 0x0000);
@@ -2085,6 +2363,14 @@ static void mso9385_hdmi_program_tx(struct mso9385_gop *gop,
 	if (tmds_hz <= 149000000ULL) {
 		riu_update_bits(atop, HDMITX_ATOP_DRV_30, 0x3f3f, 0x1214);
 		riu_update_bits(atop, HDMITX_ATOP_DRV_31, 0x3f3f, 0x1212);
+		if (gop->hdmitx_efuse_base) {
+			u16 r28 = readw(gop->hdmitx_efuse_base);
+			u8 rterm_lo = (r28 >> 10) & 0xf;
+
+			riu_update_bits(atop, HDMITX_ATOP_CTRL_40, 0x0002, 0x0000);
+			riu_update_bits(atop, HDMITX_ATOP_DRV_38, 0x00f0,
+					(u16)rterm_lo << 4);
+		}
 		riu_update_bits(atop, HDMITX_ATOP_DRV_3A, 0x0f00, 0x0f00);
 		riu_update_bits(atop, HDMITX_ATOP_TMDS_39, 0xf000, 0x8000);
 		riu_update_bits(atop, HDMITX_ATOP_DRV_32, 0x3f00, 0x0400);
@@ -2098,10 +2384,21 @@ static void mso9385_hdmi_program_tx(struct mso9385_gop *gop,
 	} else if (tmds_hz <= MSO9385_HDMI_SCDC_RATE) {
 		riu_update_bits(atop, HDMITX_ATOP_DRV_30, 0x3f3f, 0x3814);
 		riu_update_bits(atop, HDMITX_ATOP_DRV_31, 0x3f3f, 0x3838);
+		if (gop->hdmitx_efuse_base) {
+			u16 r28 = readw(gop->hdmitx_efuse_base);
+			u16 r29 = readw(gop->hdmitx_efuse_base + 4);
+			u8 rterm_lo = (r28 >> 10) & 0xf;
+
+			riu_update_bits(atop, HDMITX_ATOP_CTRL_40, 0x0002,
+					((r29 >> 7) & 1) << 1);
+			riu_update_bits(atop, HDMITX_ATOP_DRV_38, 0x00f0,
+					(u16)rterm_lo << 4);
+		}
 		riu_update_bits(atop, HDMITX_ATOP_DRV_3A, 0x0f00, 0x0800);
-		riu_update_bits(atop, HDMITX_ATOP_TMDS_39, 0xf000, 0xf000);
-		riu_update_bits(atop, HDMITX_ATOP_DRV_32, 0x3f00, 0x0000);
-		riu_update_bits(atop, HDMITX_ATOP_DRV_33, 0x3f3f, 0x0000);
+		riu_update_bits(atop, HDMITX_ATOP_TMDS_39, 0xf000, 0x8000);
+		riu_update_bits(atop, HDMITX_ATOP_DRV_38, 0x0003, 0x0000);
+		riu_update_bits(atop, HDMITX_ATOP_DRV_32, 0x3f00, 0x0400);
+		riu_update_bits(atop, HDMITX_ATOP_DRV_33, 0x3f3f, 0x0404);
 		riu_update_bits(atop, HDMITX_ATOP_DRV_41, 0xff00, 0x4400);
 		riu_update_bits(atop, HDMITX_ATOP_DRV_42, 0xffff, 0x4444);
 		riu_update_bits(atop, HDMITX_ATOP_PREEMP_6C, 0x0004, 0x0000);
@@ -2109,11 +2406,31 @@ static void mso9385_hdmi_program_tx(struct mso9385_gop *gop,
 		riu_update_bits(atop, HDMITX_ATOP_PREEMP_6E, 0x0004, 0x0000);
 		riu_update_bits(atop, HDMITX_ATOP_PREEMP_6F, 0x0004, 0x0000);
 	} else {
-		/* HDMI 2.0b >340 MHz (4K50/60 4:4:4) strong drive & pre-emphasis */
-		riu_update_bits(atop, HDMITX_ATOP_DRV_30, 0x3f3f, 0x3c28);
-		riu_update_bits(atop, HDMITX_ATOP_DRV_31, 0x3f3f, 0x3c3c);
+		/* HDMI 2.0b >340 MHz (4K50/60 4:4:4) eFUSE-calibrated drive & pre-emphasis */
+		u16 drv30 = 0x3c17, drv31 = 0x3b3b;
+
+		if (gop->hdmitx_efuse_base) {
+			u16 r28 = readw(gop->hdmitx_efuse_base);
+			u16 r29 = readw(gop->hdmitx_efuse_base + 4);
+			u8 rterm_lo = (r28 >> 10) & 0xf;
+			u8 rterm_hi = ((r29 & 3) << 2) | ((r28 >> 14) & 3);
+			u8 clk_raw = mso9385_hdmi20_clk_drv[rterm_hi];
+			u8 clk_drv = clk_raw > 2 ? (clk_raw - 2) : 0;
+			u8 dat_drv = mso9385_hdmi20_dat_drv[rterm_lo][rterm_hi];
+			u8 ch0_drv = min_t(u8, dat_drv + 1, 0x3f);
+
+			drv30 = ((u16)ch0_drv << 8) | clk_drv;
+			drv31 = ((u16)dat_drv << 8) | dat_drv;
+			riu_update_bits(atop, HDMITX_ATOP_CTRL_40, 0x0002,
+					((r29 >> 7) & 1) << 1);
+			riu_update_bits(atop, HDMITX_ATOP_DRV_38, 0x00f0,
+					(u16)rterm_hi << 4);
+		}
+		riu_update_bits(atop, HDMITX_ATOP_DRV_30, 0x3f3f, drv30);
+		riu_update_bits(atop, HDMITX_ATOP_DRV_31, 0x3f3f, drv31);
 		riu_update_bits(atop, HDMITX_ATOP_DRV_3A, 0x0f00, 0x0800);
 		riu_update_bits(atop, HDMITX_ATOP_TMDS_39, 0xf000, 0xf000);
+		riu_update_bits(atop, HDMITX_ATOP_DRV_38, 0x0003, 0x0000);
 		riu_update_bits(atop, HDMITX_ATOP_DRV_32, 0x3f00, 0x0000);
 		riu_update_bits(atop, HDMITX_ATOP_DRV_33, 0x3f3f, 0x0000);
 		riu_update_bits(atop, HDMITX_ATOP_DRV_41, 0xff00, 0x0000);
@@ -2232,7 +2549,8 @@ static int mso9385_v0_calc_timing(const struct drm_display_mode *mode,
 				   ((mode->flags & DRM_MODE_FLAG_INTERLACE) ? 2 : 1),
 				   clock.denominator);
 	u64 out_frame_pix = (u64)mode->htotal * mode->vtotal;
-	u64 mvop_pix_hz, syn;
+	u64 mvop_pix_hz, mvop_dc0_hz, syn = 0;
+	bool is_4k2p = (fetch_w > 1920);
 	u32 vtotal, htotal, vimg;
 
 	if (!sc_pixel_hz || !out_frame_pix || !dst_h)
@@ -2252,27 +2570,38 @@ static int mso9385_v0_calc_timing(const struct drm_display_mode *mode,
 	htotal = ALIGN(fetch_w + 160, 16);
 	if (fetch_w == 1920 && htotal < 2200)
 		htotal = 2200;
-	if (htotal > 4095)
+	else if (fetch_w == 3840 && mode->htotal >= 4400 && mode->htotal <= 5500)
+		htotal = 4400;
+	if (htotal > (is_4k2p ? 8190 : 4095))
 		return -EINVAL;
 
 	mvop_pix_hz = div64_u64((u64)htotal * vtotal * sc_pixel_hz,
 				out_frame_pix);
-	/* Single-pixel MVOP synth (432 MHz base) locks up to 216 MHz */
-	if (!mvop_pix_hz || mvop_pix_hz > 216000000ULL)
+	/* MVOP 4K2P emits 2 pixels per DC0 clock; synth locks up to 216 MHz. */
+	mvop_dc0_hz = is_4k2p ? (mvop_pix_hz >> 1) : mvop_pix_hz;
+	if (!mvop_dc0_hz)
 		return -EINVAL;
 
-	/* Compute from the same rational cadence as SC/TX, without truncating
-	 * the intermediate MVOP pixel rate to integral Hz.
-	 */
-	if (clock.denominator == 1)
-		syn = div64_u64(432000000ULL << 27, mvop_pix_hz);
-	else
-		syn = mul_u64_u64_div_u64(432000000ULL << 27,
-					 out_frame_pix * clock.denominator,
-					 (u64)htotal * vtotal * clock.numerator *
-					 ((mode->flags & DRM_MODE_FLAG_INTERLACE) ? 2 : 1));
-	if (syn < 0x10000000ULL || syn > U32_MAX)
+	if (mvop_dc0_hz <= 216000000ULL) {
+		/*
+		 * Compute from the same rational cadence as SC/TX, without
+		 * truncating the intermediate MVOP pixel rate to integral Hz.
+		 */
+		if (clock.denominator == 1)
+			syn = div64_u64(432000000ULL << 27, mvop_dc0_hz);
+		else
+			syn = mul_u64_u64_div_u64(432000000ULL << (is_4k2p ? 28 : 27),
+						 out_frame_pix * clock.denominator,
+						 (u64)htotal * vtotal * clock.numerator *
+						 ((mode->flags & DRM_MODE_FLAG_INTERLACE) ? 2 : 1));
+		if (syn < 0x10000000ULL || syn > U32_MAX)
+			return -EINVAL;
+	} else if (is_4k2p && mvop_dc0_hz <= 345000000ULL) {
+		/* Fixed 345 MHz 4K2P DC0 clock (690 Mpx/s) paced by XC handshake. */
+		syn = 0;
+	} else {
 		return -EINVAL;
+	}
 
 	if (dst_y == 0 && dst_h == mode->vdisplay) {
 		vimg = (vtotal - src_h) + 1;
@@ -2283,6 +2612,13 @@ static int mso9385_v0_calc_timing(const struct drm_display_mode *mode,
 		if (vimg + src_h > vtotal)
 			vimg = max_t(u32, 1, vtotal - src_h);
 	}
+	/*
+	 * At fixed 345 MHz 4K2P DC0 (free-running faster than SC0 297 MHz),
+	 * SC_BK10 VDE_START is 0, so keep vimg <= 30 to ensure MVOP delivers
+	 * line 0 before SC0 enters active scanout and latches via XC handshake.
+	 */
+	if (!syn && vimg > 30)
+		vimg = 30;
 
 	if (out_htotal)
 		*out_htotal = htotal;
@@ -2294,6 +2630,321 @@ static int mso9385_v0_calc_timing(const struct drm_display_mode *mode,
 		*out_synth = (u32)syn;
 
 	return 0;
+}
+
+static void mso9385_hdrip_set_dither(struct mso9385_gop *gop, u8 output_bpc)
+{
+	void __iomem *bk7a;
+
+	if (!gop->has_hdrip)
+		return;
+
+	bk7a = gop->sc_base + SC_BK7A_OFF;
+	if (output_bpc <= 8 || gop->hdrip_mode != MSO9385_HDRIP_BYPASS) {
+		/* C2P_Reg_SetDitherSettingOn_ScalerPath (required into 8-bit SC0 FBL) */
+		riu_update_bits(bk7a, SC_BK7A_DITHER_EN, BIT(1), BIT(1));
+		riu_update_bits(bk7a, SC_BK7A_DITHER_CFG, 0x0c00, 0x0800);
+	} else {
+		riu_update_bits(bk7a, SC_BK7A_DITHER_EN, BIT(1), 0);
+	}
+}
+
+/* Limited-range YCbCr -> full-range RGB signed Q13 (* 8192) for SC_BK7A[0x08..0x10] */
+static const s16 mso9385_hdrip_y2r_709[9] = {
+	 9575,     0, 14742,
+	 9575, -1754, -4383,
+	 9575, 17372,     0,
+};
+
+static const s16 mso9385_hdrip_y2r_2020[9] = {
+	 9539,     0, 13751,
+	 9539, -1535, -5328,
+	 9539, 17545,     0,
+};
+
+/* Linear RGB gamut matrices in Q14 (shift=3) */
+static const s16 mso9385_hdrip_gm_2020_to_709[9] = {
+	 27206, -9628, -1193,
+	 -2041, 18561,  -136,
+	  -298, -1648, 18329,
+};
+
+static const s16 mso9385_hdrip_gm_709_to_2020[9] = {
+	 10280,  5395,   710,
+	  1132, 15065,   187,
+	   269,  1442, 14674,
+};
+
+/* Limited-range RGB -> YCbCr signed Q13 (* 8192) for SC_BK7A[0x29..0x31] */
+static const s16 mso9385_hdrip_r2y_709[9] = {
+	 1496,  5032,   508,
+	 -824, -2774,  3598,
+	 3598, -3268,  -330,
+};
+
+static const s16 mso9385_hdrip_r2y_2020[9] = {
+	 1848,  4770,   418,
+	-1005, -2593,  3598,
+	 3598, -3309,  -289,
+};
+
+/* C2P writeMdGamma_C2P full-range piecewise-linear OETF segment table (SC_BK7A[0x36..0x5b]) */
+static const u16 mso9385_hdrip_oetf_seg_full[38] = {
+	0xffff, 0xffff, 0x0000, 0xffff, 0x0000, 0xffff, 0x0000, 0xffff,
+	0x2108, 0x3333, 0x3333, 0x3333, 0x3333, 0x3333, 0x3333, 0x4443,
+	0x0400, 0x0010, 0x2008, 0x0080, 0x8030, 0x0140, 0xe060, 0x0200,
+	0x4090, 0x02c1, 0xa0c0, 0x0381, 0x00f0, 0x0442, 0x6120, 0x0502,
+	0xc150, 0x05c2, 0x2180, 0x0683, 0xc1c0, 0x0003,
+};
+
+/*
+ * Build a 512-entry 15-bit (0..32767) C2P B02 I-by-I TMO LUT from 12
+ * piecewise control knots using an extended-Reinhard shoulder roll-off:
+ *   x = u * src_nits / dst_nits,  y = x * (1 + x / R^2) / (1 + x)
+ * where R = src_nits / dst_nits. Guarantees y(0) = 0, y(1) = 1, and exact
+ * identity when src_nits == dst_nits.
+ */
+static void mso9385_hdrip_build_12p_tmo_lut(u16 lut[512], u16 src_nits,
+					    u16 dst_nits)
+{
+	static const u16 knots_x[12] = {
+		0, 8, 16, 32, 64, 96, 128, 192, 256, 320, 384, 511
+	};
+	u16 knots_y[12];
+	u32 src = clamp_t(u32, src_nits, 100, 10000);
+	u32 dst = clamp_t(u32, dst_nits, 50, 10000);
+	unsigned int k, i;
+
+	for (k = 0; k < ARRAY_SIZE(knots_x); k++) {
+		u32 xk = knots_x[k];
+		u64 y;
+
+		if (xk == 0) {
+			knots_y[k] = 0;
+			continue;
+		}
+		if (xk == 511) {
+			knots_y[k] = 32767;
+			continue;
+		}
+		if (dst >= src) {
+			/* Linear gain capped at unity (exact identity when dst == src). */
+			y = div_u64((u64)xk * 32767ULL * dst, 511ULL * src);
+		} else {
+			/*
+			 * Extended Reinhard in integer math (Q16 normalized u):
+			 *   u = xk / 511
+			 *   y = (u * src * (src + u * dst)) / (src * (dst + u * src))
+			 *     = (xk * (511 * src + xk * dst)) / (511 * (511 * dst + xk * src))
+			 */
+			u64 num = (u64)xk * (511ULL * src + (u64)xk * dst) * 32767ULL;
+			u64 den = 511ULL * (511ULL * dst + (u64)xk * src);
+
+			y = div64_u64(num + (den >> 1), den);
+		}
+		knots_y[k] = min_t(u64, y, 32767ULL);
+	}
+
+	for (k = 0; k < ARRAY_SIZE(knots_x) - 1; k++) {
+		u32 x0 = knots_x[k], x1 = knots_x[k + 1];
+		u32 y0 = knots_y[k], y1 = knots_y[k + 1];
+		u32 dx = x1 - x0;
+
+		for (i = x0; i <= x1; i++)
+			lut[i] = y0 + ((u32)(i - x0) * (y1 - y0) + (dx >> 1)) / dx;
+	}
+}
+
+static void mso9385_hdrip_apply(struct mso9385_gop *gop, u8 mode,
+				u16 tmo_src_nits, u16 tmo_dst_nits,
+				bool force_route)
+{
+	void __iomem *bk02, *bk50, *bk67, *bk7a, *bk7b;
+	const s16 *y2r, *gm, *r2y;
+	const u32 *eotf;
+	const u16 *oetf;
+	u16 gm_shift;
+	u32 miu_addr;
+	u8 *buf;
+	bool tmo_en = (tmo_dst_nits > 0);
+	bool lut_dirty;
+	unsigned int i;
+
+	if (!gop->has_hdrip || !gop->hdrip_adl_va || !gop->clk1_base)
+		return;
+	lut_dirty = (mode != gop->hdrip_mode) ||
+		    (tmo_dst_nits != gop->hdrip_tmo_dst_nits) ||
+		    (tmo_en && tmo_src_nits != gop->hdrip_tmo_src_nits);
+	if (!force_route && !lut_dirty)
+		return;
+
+	bk02 = gop->sc_base + SC_BK02_OFF;
+	bk50 = gop->sc_base + SC_BK50_OFF;
+	bk67 = gop->sc_base + SC_BK67_OFF;
+	bk7a = gop->sc_base + SC_BK7A_OFF;
+	bk7b = gop->sc_base + SC_BK7B_OFF;
+
+	if (mode == MSO9385_HDRIP_BYPASS) {
+		riu_write(bk7a, SC_BK7A_B01_BYPASS, 0x00fd);
+		riu_write(bk7a, SC_BK7A_TMO_BYPASS, 0x000f);
+		riu_write(bk7b, SC_BK7B_B04_BYPASS, 0x007e);
+		riu_update_bits(bk02, SC_BK02_2P_2A, 0x0300, 0x0100);
+		riu_update_bits(bk50, SC_BK50_DATA_PATH, 0x003f, 0x0004);
+		riu_update_bits(bk7a, SC_BK7A_PATH_79, 0xf700, 0x0000);
+		gop->hdrip_mode = MSO9385_HDRIP_BYPASS;
+		gop->hdrip_tmo_src_nits = 0;
+		gop->hdrip_tmo_dst_nits = 0;
+		mso9385_hdrip_set_dither(gop, gop->connector.state ?
+					 gop->connector.state->hdmi.output_bpc : 8);
+		return;
+	}
+
+	switch (mode) {
+	case MSO9385_HDRIP_HDR10_TO_SDR:
+		y2r = mso9385_hdrip_y2r_2020;
+		gm = mso9385_hdrip_gm_2020_to_709;
+		r2y = mso9385_hdrip_r2y_709;
+		gm_shift = 3 << 10;	/* Q14 */
+		eotf = mso9385_hdrip_eotf_pq_tmo;
+		oetf = mso9385_hdrip_oetf_g22;
+		break;
+	case MSO9385_HDRIP_HLG_TO_SDR:
+		y2r = mso9385_hdrip_y2r_2020;
+		gm = mso9385_hdrip_gm_2020_to_709;
+		r2y = mso9385_hdrip_r2y_709;
+		gm_shift = 3 << 10;	/* Q14 */
+		eotf = mso9385_hdrip_eotf_hlg;
+		oetf = mso9385_hdrip_oetf_g22;
+		break;
+	case MSO9385_HDRIP_SDR_TO_HDR10:
+		y2r = mso9385_hdrip_y2r_709;
+		gm = mso9385_hdrip_gm_709_to_2020;
+		r2y = mso9385_hdrip_r2y_2020;
+		gm_shift = 3 << 10;	/* Q14 */
+		eotf = mso9385_hdrip_eotf_g22;
+		oetf = mso9385_hdrip_oetf_sdr2hdr;
+		break;
+	default:
+		return;
+	}
+
+	/* 1. Ungate CLKGEN1 (0x100a) Video HDRIP clocks before SRAM/LUT access */
+	riu_update_bits(gop->clk1_base, CLKGEN1_HDR_25, BIT(4), 0);
+	riu_update_bits(gop->clk1_base, CLKGEN1_HDR_43, BIT(0), 0);
+	riu_update_bits(gop->clk1_base, CLKGEN1_HDR_44, BIT(0), 0);
+	riu_update_bits(gop->clk1_base, CLKGEN1_HDR_46, BIT(0), 0);
+
+	/* 2. Program Input Y2R + offsets, Gamut 3x3, Output R2Y, and OETF segments */
+	riu_update_bits(bk7a, SC_BK7A_FMT_CTRL, 0x3fbf, 0x003c | gm_shift);
+	for (i = 0; i < 9; i++) {
+		riu_write(bk7a, SC_BK7A_Y2R_C11 + i, y2r[i] & 0xffff);
+		riu_write(bk7a, SC_BK7A_GM_C11 + i, gm[i] & 0xffff);
+		riu_write(bk7a, SC_BK7A_R2Y_C11 + i, r2y[i] & 0xffff);
+	}
+	for (i = 0; i < 3; i++) {
+		s32 off = (s32)y2r[i * 3] * 1024 +
+			  (s32)y2r[i * 3 + 1] * 8192 +
+			  (s32)y2r[i * 3 + 2] * 8192;
+
+		riu_write(bk7a, SC_BK7A_Y2R_OFF0_LO + i * 2, off & 0xffff);
+		riu_write(bk7a, SC_BK7A_Y2R_OFF0_LO + i * 2 + 1,
+			  ((u32)off >> 16) & 0xffff);
+	}
+	riu_write(bk7a, SC_BK7A_Y2R_CLIP0, 0x0000);
+	riu_write(bk7a, SC_BK7A_Y2R_CLIP0 + 1, 0xfffc);
+	riu_write(bk7a, SC_BK7A_Y2R_CLIP0 + 2, 0x0004);
+	riu_write(bk7a, SC_BK7A_Y2R_CLIP0 + 3, 0x0001);
+	riu_write(bk7a, SC_BK7A_Y2R_CLIP0 + 4, 0xffff);
+	riu_write(bk7a, SC_BK7A_Y2R_CLIP0 + 5, 0x07ff);
+	riu_update_bits(bk7a, SC_BK7A_R2Y_CFG, BIT(0), 0);
+	riu_write(bk7a, SC_BK7A_TMO_BYPASS, tmo_en ? 0x000e : 0x000f);
+	riu_update_bits(bk7a, SC_BK7A_B02_CTRL_72, 0x0003, 0x0000);
+	for (i = 0; i < ARRAY_SIZE(mso9385_hdrip_oetf_seg_full); i++) {
+		if (i == 2 || i == 4 || i == 6)
+			continue;
+		riu_write(bk7a, SC_BK7A_OETF_SEG_BASE + i,
+			  mso9385_hdrip_oetf_seg_full[i]);
+	}
+
+	/*
+	 * 3. Pack EOTF (subclient 11, 256x32b), optional B02 12-point TMO
+	 *    I-by-I LUT (subclient 7, 512x15b), and OETF (subclient 6, 512x16b)
+	 *    into the same 512-entry 32B AutoDownload burst.
+	 */
+	if (lut_dirty) {
+		u16 tmo_lut[512];
+
+		if (tmo_en)
+			mso9385_hdrip_build_12p_tmo_lut(tmo_lut, tmo_src_nits,
+							tmo_dst_nits);
+
+		buf = gop->hdrip_adl_va;
+		memset(buf, 0, MSO9385_HDRIP_ADL_BYTES);
+		for (i = 0; i < 256; i++) {
+			u8 *p = buf + i * 32;
+			u32 v = eotf[i];
+
+			p[0] = v & 0xff;
+			p[1] = (v >> 8) & 0xff;
+			p[2] = (v >> 16) & 0xff;
+			p[3] = (v >> 24) & 0xff;
+			p[13] |= 0x90;
+			p[14] = i & 0xff;
+			p[15] = (i >> 8) & 1;
+		}
+		if (tmo_en) {
+			for (i = 0; i < 512; i++) {
+				u8 *p = buf + i * 32;
+				u16 v = tmo_lut[i] & 0x7fff;
+
+				p[4] = v & 0xff;
+				p[5] = (p[5] & 0x80) | ((v >> 8) & 0x7f);
+				p[13] |= 0xa0;
+				p[14] = i & 0xff;
+				p[15] = (i >> 8) & 1;
+			}
+		}
+		for (i = 0; i < 512; i++) {
+			u8 *p = buf + i * 32;
+			u16 v = oetf[i];
+
+			p[11] = (p[11] & 0x0f) | ((v & 0x0f) << 4);
+			p[12] = (v >> 4) & 0xff;
+			p[13] = (p[13] & 0x30) | 0xc0 | ((v >> 12) & 0x0f);
+			p[14] = i & 0xff;
+			p[15] = (i >> 8) & 1;
+		}
+		dma_wmb();
+		mstar_flush_miu_pipe();
+
+		riu_update_bits(bk7a, SC_BK7A_ADL_SRAM_EN,
+				BIT(15) | BIT(2) | BIT(1) | BIT(0),
+				BIT(15));
+		riu_update_bits(bk7a, SC_BK7A_ADL_SRAM_MODE, BIT(15) | 0x0003, 0x0003);
+
+		miu_addr = (u32)gop->hdrip_adl_dma;
+		riu_write(bk67, SC_BK67_MIU_SEL, 0x0000);
+		riu_write(bk67, SC_BK67_HDR_BASE_LO, (miu_addr >> 5) & 0xffff);
+		riu_update_bits(bk67, SC_BK67_HDR_BASE_HI, 0x07ff,
+				(miu_addr >> 21) & 0x07ff);
+		riu_write(bk67, SC_BK67_HDR_DEPTH, MSO9385_HDRIP_ADL_ENTRIES);
+		riu_write(bk67, SC_BK67_HDR_REQ_LEN, 64);
+		riu_update_bits(bk67, SC_BK67_HDR_TRIG, BIT(0), BIT(0));
+	}
+
+	/* 4. Route SC0 through C2P Video HDRIP (HAL_DMS_XC_SetDataPath) & unbypass B01 (+B02 TMO) */
+	riu_update_bits(bk02, SC_BK02_2P_2A, 0x0300, 0x0200);
+	riu_update_bits(bk50, SC_BK50_DATA_PATH, 0x003f, 0x0016);
+	riu_update_bits(bk7a, SC_BK7A_PATH_79, 0xf700, 0x2000);
+	riu_update_bits(bk7a, SC_BK7A_PATH_7A, 0xf000, 0xf000);
+	riu_update_bits(bk7a, SC_BK7A_DITHER_CFG, BIT(7) | 0x0c00, BIT(7) | 0x0800);
+	riu_update_bits(bk7a, SC_BK7A_DITHER_EN, BIT(1), BIT(1));
+	riu_update_bits(bk7a, SC_BK7A_PATH_7E, BIT(0), 0);
+	riu_write(bk7a, SC_BK7A_B01_BYPASS, tmo_en ? 0x0000 : 0x0080);
+	riu_write(bk7b, SC_BK7B_B04_BYPASS, 0x007e);
+	gop->hdrip_mode = mode;
+	gop->hdrip_tmo_src_nits = tmo_en ? tmo_src_nits : 0;
+	gop->hdrip_tmo_dst_nits = tmo_dst_nits;
 }
 
 static void mso9385_v0_disable_hw(struct mso9385_gop *gop)
@@ -2319,6 +2970,9 @@ static void mso9385_v0_disable_hw(struct mso9385_gop *gop)
 			SC_BK20_MAIN_WIN_EN, 0);
 	riu_update_bits(sc_bk01, SC_BK01_INPUT_SRC,
 			SC_BK01_DISABLE_IN, SC_BK01_DISABLE_IN);
+	riu_update_bits(sc_bk01, SC_BK01_CAP_HSIZE, SC_BK01_CAP_2P_EN, 0);
+	riu_update_bits(sc_bk01, SC_BK01_2P_CTRL, 0x0007, 0);
+	riu_update_bits(sc_bk02, SC_BK02_2P_CTRL, 0xc000, 0);
 	riu_update_bits(sc_bk02, SC_BK02_HANDSHAKE, SC_BK02_HS_MASK, 0);
 	riu_write(sc_bk02, SC_BK02_HSD_HI, 0);
 	riu_write(sc_bk02, SC_BK02_VSD_HI, 0);
@@ -2352,15 +3006,21 @@ static void mso9385_v0_disable_hw(struct mso9385_gop *gop)
 		riu_update_bits(gop->mvop_base, MVOP_CTRL, MVOP_CTRL_EN, 0);
 		riu_update_bits(gop->mvop_base, MVOP_XC_SYNC,
 				MVOP_XC_SYNC_HS | MVOP_XC_SYNC_TIMING, 0);
-		riu_write(gop->mvop_base, MVOP_LOAD_REG, MVOP_LOAD_PULSE);
-		riu_write(gop->mvop_base, MVOP_LOAD_REG, 0);
-		riu_write(gop->mvop_base, MVOP_LOAD_REG, MVOP_LOAD_FORCE);
-		riu_write(gop->mvop_base, MVOP_LOAD_REG, 0);
+		riu_update_bits(gop->mvop_base, MVOP_LOAD_REG, MVOP_LOAD_PULSE,
+				MVOP_LOAD_PULSE);
+		riu_update_bits(gop->mvop_base, MVOP_LOAD_REG, MVOP_LOAD_PULSE, 0);
+		riu_update_bits(gop->mvop_base, MVOP_LOAD_REG, MVOP_LOAD_FORCE,
+				MVOP_LOAD_FORCE);
+		riu_update_bits(gop->mvop_base, MVOP_LOAD_REG, MVOP_LOAD_FORCE, 0);
 	}
 	riu_update_bits(gop->clk_base, CLKGEN0_MVOP_DC0,
 			CLKGEN0_DC0_GATE, CLKGEN0_DC0_GATE);
 
+	mso9385_hdrip_apply(gop, MSO9385_HDRIP_BYPASS, 0, 0, true);
 	gop->v0.active = false;
+	gop->v0.cur_hdr_mode = MSO9385_HDRIP_BYPASS;
+	gop->v0.cur_tmo_source_nits = 0;
+	gop->v0.cur_tmo_target_nits = 0;
 }
 
 /*
@@ -2409,19 +3069,28 @@ static const s16 mso9385_v0_csc[3][3][2][9] = {
 
 static void mso9385_v0_set_color(struct mso9385_gop *gop,
 				 const struct drm_plane_state *state,
-				 const struct drm_display_mode *mode)
+				 const struct drm_display_mode *mode,
+				 u8 hdr_mode)
 {
 	struct mso9385_video_plane *v0 = &gop->v0;
-	const s16 *output = mso9385_gop_r2y(gop->connector.state, mode);
 	void __iomem *bank = gop->sc_base + SC_BK02_OFF;
-	u8 target = mode->vdisplay < 720 ? DRM_COLOR_YCBCR_BT601 :
-					       DRM_COLOR_YCBCR_BT709;
+	bool hdr = hdr_mode != MSO9385_HDRIP_BYPASS;
 	u8 encoding = state->color_encoding, range = state->color_range;
-	const s16 *matrix;
+	const s16 *output, *matrix;
 	u16 control = 0;
 	unsigned int i;
+	u8 target = mode->vdisplay < 720 ? DRM_COLOR_YCBCR_BT601 :
+					       DRM_COLOR_YCBCR_BT709;
+
+	/* HDRIP performs its own input color conversion. */
+	if (hdr) {
+		if (v0->active && v0->cur_hdr_mode != MSO9385_HDRIP_BYPASS)
+			return;
+		goto latch;
+	}
 
 	/* RGB output retains the HDMITx YCC domain selected by mode height. */
+	output = mso9385_gop_r2y(gop->connector.state, mode);
 	if (output == mso9385_r2y_601)
 		target = DRM_COLOR_YCBCR_BT601;
 	else if (output == mso9385_r2y_709)
@@ -2429,8 +3098,14 @@ static void mso9385_v0_set_color(struct mso9385_gop *gop,
 	else if (output == mso9385_r2y_2020)
 		target = DRM_COLOR_YCBCR_BT2020;
 
-	if (v0->active && v0->cur_encoding == encoding && v0->cur_range == range &&
+	if (v0->active && v0->cur_hdr_mode == MSO9385_HDRIP_BYPASS &&
+	    v0->cur_encoding == encoding && v0->cur_range == range &&
 	    v0->cur_output_encoding == target)
+		return;
+
+	if (encoding >= ARRAY_SIZE(mso9385_v0_csc[0]) ||
+	    range >= ARRAY_SIZE(mso9385_v0_csc[0][0]) ||
+	    target >= ARRAY_SIZE(mso9385_v0_csc))
 		return;
 
 	if (encoding != target || range == DRM_COLOR_YCBCR_FULL_RANGE) {
@@ -2442,14 +3117,33 @@ static void mso9385_v0_set_color(struct mso9385_gop *gop,
 		if (range == DRM_COLOR_YCBCR_LIMITED_RANGE)
 			control |= SC_BK02_INPUT_CSC_Y16;
 	}
+	v0->cur_encoding = encoding;
+	v0->cur_range = range;
+	v0->cur_output_encoding = target;
+
+latch:
 	riu_update_bits(bank, SC_BK02_INPUT_CSC_CTRL, SC_BK02_INPUT_CSC_MASK, control);
 	riu_update_bits(gop->sc_base + SC_BK00_OFF, SC_BK00_DBUF_TRIG,
 			SC_BK00_DBUF_LOAD, SC_BK00_DBUF_LOAD);
 	riu_update_bits(gop->sc_base + SC_BK00_OFF, SC_BK00_DBUF_TRIG,
 			SC_BK00_DBUF_LOAD, 0);
-	v0->cur_encoding = encoding;
-	v0->cur_range = range;
-	v0->cur_output_encoding = target;
+}
+
+static bool mso9385_v0_format_mod_supported(struct drm_plane *plane,
+					    u32 format, u64 modifier)
+{
+	switch (modifier) {
+	case DRM_FORMAT_MOD_LINEAR:
+		return format == DRM_FORMAT_NV12 || format == DRM_FORMAT_NV21 ||
+		       format == DRM_FORMAT_YUYV || format == DRM_FORMAT_YVYU;
+	case DRM_FORMAT_MOD_MSTAR_16X32:
+		return format == DRM_FORMAT_NV12 || format == DRM_FORMAT_NV21;
+	case DRM_FORMAT_MOD_MSTAR_32X16:
+		return format == DRM_FORMAT_NV12 || format == DRM_FORMAT_NV21 ||
+		       format == DRM_FORMAT_P010;
+	default:
+		return false;
+	}
 }
 
 static int mso9385_v0_atomic_check(struct drm_plane *plane,
@@ -2460,11 +3154,16 @@ static int mso9385_v0_atomic_check(struct drm_plane *plane,
 	const struct drm_display_mode *mode;
 	struct drm_framebuffer *fb = new_state->fb;
 	u32 src_w, src_h, dst_w, dst_h, fetch_w;
-	u32 src_x, src_y, pitch;
+	u32 src_x, src_y, pitch, msb_stride;
+	bool is_10bit, is_tiled;
 	int ret;
 
 	if (!new_state->crtc || !fb)
 		return 0;
+
+	if (!mso9385_v0_format_mod_supported(plane, fb->format->format,
+					     fb->modifier))
+		return -EINVAL;
 
 	crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
 	if (WARN_ON(!crtc_state))
@@ -2485,15 +3184,44 @@ static int mso9385_v0_atomic_check(struct drm_plane *plane,
 	dst_w = drm_rect_width(&new_state->dst);
 	dst_h = drm_rect_height(&new_state->dst);
 
-	if (src_w < 16 || src_h < 16 || dst_w < 16 || dst_h < 16 || (dst_w & 1))
+	if (src_w < 16 || src_h < 16 || dst_w < 16 || dst_h < 16 ||
+	    (src_x & 1) || (src_w & 1) || (dst_w & 1))
 		return -EINVAL;
 
+	is_10bit = (fb->format->format == DRM_FORMAT_P010);
+	is_tiled = (fb->modifier != DRM_FORMAT_MOD_LINEAR);
 	pitch = fb->pitches[0];
-	if ((pitch & 15) || (pitch >> 3) > 0x7ff)
+	msb_stride = is_10bit ? (pitch >> 1) : pitch;
+
+	if ((msb_stride & 15) || (msb_stride >> 3) > 0x7ff)
 		return -EINVAL;
 
-	if (fb->format->format == DRM_FORMAT_NV12 ||
-	    fb->format->format == DRM_FORMAT_NV21) {
+	if (is_tiled) {
+		u32 tile_w = (fb->modifier == DRM_FORMAT_MOD_MSTAR_32X16) ? 32 : 16;
+
+		if (src_x || src_y)
+			return -EINVAL;
+		if (msb_stride & (tile_w - 1))
+			return -EINVAL;
+	}
+
+	if (is_10bit) {
+		u64 y_msb_sz = ALIGN((u64)msb_stride * ALIGN(fb->height, 16), 256);
+		u64 y_lsb_sz = (u64)ALIGN(msb_stride, 128) * ALIGN(fb->height, 64) / 4;
+		u64 uv_msb_sz = ALIGN((u64)msb_stride * ALIGN(fb->height, 32) / 2, 256);
+		u64 uv_lsb_sz = (u64)ALIGN(msb_stride, 128) * ALIGN(fb->height / 2, 64) / 4;
+
+		if (fb->pitches[1] != pitch || (pitch & 1))
+			return -EINVAL;
+		if ((src_y & 1) || (src_h & 1))
+			return -EINVAL;
+		if ((fb->offsets[0] & 7) || (fb->offsets[1] & 7))
+			return -EINVAL;
+		if (fb->offsets[0] + y_msb_sz + y_lsb_sz > fb->obj[0]->size ||
+		    fb->offsets[1] + uv_msb_sz + uv_lsb_sz > fb->obj[1]->size)
+			return -EINVAL;
+	} else if (fb->format->format == DRM_FORMAT_NV12 ||
+		   fb->format->format == DRM_FORMAT_NV21) {
 		if (fb->pitches[1] != pitch)
 			return -EINVAL;
 		if ((src_y & 1) || (src_h & 1))
@@ -2505,9 +3233,9 @@ static int mso9385_v0_atomic_check(struct drm_plane *plane,
 			return -EINVAL;
 	}
 
-	/* Single-pixel MVOP fetch is limited to 1920 pixels wide */
+	/* MVOP supports 1P up to 1920 wide and 4K2P up to 3840 wide */
 	fetch_w = ALIGN(src_w + (src_x & 15), 16);
-	if (fetch_w > 1920)
+	if (fetch_w > 3840 || src_h > 2160)
 		return -EINVAL;
 
 	mode = crtc_state->adjusted_mode.clock ?
@@ -2529,6 +3257,10 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	struct mso9385_video_plane *v0 = to_mso9385_v0(plane);
 	struct mso9385_gop *gop = v0->gop;
 	struct drm_framebuffer *fb = new_state->fb;
+	struct mso9385_v0_plane_state *v0_state = to_mso9385_v0_state(new_state);
+	u8 hdr_mode = v0_state->hdr_mode;
+	u16 tmo_src_nits = v0_state->tmo_source_nits;
+	u16 tmo_dst_nits = v0_state->tmo_target_nits;
 	void __iomem *mvop = gop->mvop_base;
 	void __iomem *sc_bk00 = gop->sc_base + SC_BK00_OFF;
 	void __iomem *sc_bk01 = gop->sc_base + SC_BK01_OFF;
@@ -2540,14 +3272,15 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	void __iomem *sc_bk23 = gop->sc_base + SC_BK23_OFF;
 	void __iomem *sc_bk2f = gop->sc_base + SC_BK2F_OFF;
 	void __iomem *sc_bk50 = gop->sc_base + SC_BK50_OFF;
-	dma_addr_t y_addr, uv_addr;
-	u32 fourcc, pitch, pitch_words, pitch_px, synth = 0;
+	dma_addr_t y_addr, uv_addr, y_lsb_addr = 0, uv_lsb_addr = 0;
+	u64 modifier;
+	u32 fourcc, pitch, msb_stride, pitch_words, pitch_px, synth = 0;
 	u16 src_x, src_y, src_w, src_h, h_crop, fetch_w;
 	u16 x1, y1, x2, y2, dst_w, dst_h;
 	u16 htotal = 0, vtotal = 0, vimg = 0, vb_half, hs_vtt, hs_bot_vs;
 	u16 hde_start, vde_start, eff_dst_w, h_after_hsd;
 	u16 in_cfg, pat_bg;
-	bool is_422, uv_swap;
+	bool is_422, is_10bit, tile_16x32, tile_32x16, uv_swap, is_4k2p;
 
 	if (!fb || !new_state->visible) {
 		mso9385_v0_disable_hw(gop);
@@ -2555,7 +3288,11 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	}
 
 	fourcc = fb->format->format;
+	modifier = fb->modifier;
 	is_422 = (fourcc == DRM_FORMAT_YUYV || fourcc == DRM_FORMAT_YVYU);
+	is_10bit = (fourcc == DRM_FORMAT_P010);
+	tile_16x32 = (modifier == DRM_FORMAT_MOD_MSTAR_16X32);
+	tile_32x16 = (modifier == DRM_FORMAT_MOD_MSTAR_32X16);
 	uv_swap = (fourcc == DRM_FORMAT_NV21 || fourcc == DRM_FORMAT_YVYU);
 
 	src_x = new_state->src.x1 >> 16;
@@ -2564,6 +3301,7 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	src_h = drm_rect_height(&new_state->src) >> 16;
 	h_crop = src_x & 15;
 	fetch_w = ALIGN(src_w + h_crop, 16);
+	is_4k2p = (fetch_w > 1920);
 
 	x1 = new_state->dst.x1;
 	y1 = new_state->dst.y1;
@@ -2573,14 +3311,29 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	dst_h = y2 - y1;
 
 	pitch = fb->pitches[0];
-	pitch_words = pitch >> 3;
-	pitch_px = is_422 ? (pitch >> 1) : pitch;
+	msb_stride = is_10bit ? (pitch >> 1) : pitch;
+	pitch_words = ((tile_16x32 || tile_32x16) ? ALIGN(msb_stride, 32) : msb_stride) >> 3;
+	if (tile_16x32 || tile_32x16)
+		pitch_px = (ALIGN(msb_stride, 128) >> 7) << 2;
+	else
+		pitch_px = is_422 ? (pitch >> 1) : msb_stride;
 
 	if (is_422) {
 		y_addr = drm_fb_dma_get_gem_obj(fb, 0)->dma_addr +
 			 fb->offsets[0] + src_y * pitch +
 			 ((src_x & ~15U) * 2);
 		uv_addr = y_addr + 16;
+	} else if (is_10bit) {
+		u64 y_msb_sz = ALIGN((u64)msb_stride * ALIGN(fb->height, 16), 256);
+		u64 uv_msb_sz = ALIGN((u64)msb_stride * ALIGN(fb->height, 32) / 2, 256);
+
+		y_addr = drm_fb_dma_get_gem_obj(fb, 0)->dma_addr + fb->offsets[0];
+		y_lsb_addr = y_addr + y_msb_sz;
+		uv_addr = drm_fb_dma_get_gem_obj(fb, 1)->dma_addr + fb->offsets[1];
+		uv_lsb_addr = uv_addr + uv_msb_sz;
+	} else if (tile_16x32 || tile_32x16) {
+		y_addr = drm_fb_dma_get_gem_obj(fb, 0)->dma_addr + fb->offsets[0];
+		uv_addr = drm_fb_dma_get_gem_obj(fb, 1)->dma_addr + fb->offsets[1];
 	} else {
 		y_addr = drm_fb_dma_get_gem_obj(fb, 0)->dma_addr +
 			 fb->offsets[0] + src_y * pitch +
@@ -2592,17 +3345,29 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 
 	dma_wmb();
 	mstar_flush_miu_pipe();
-	mso9385_v0_set_color(gop, new_state, mode);
+	mso9385_v0_set_color(gop, new_state, mode, hdr_mode);
 
-	/* Fast path: page flip with identical format and window geometry */
+	/* Fast path: page flip with identical format, modifier, and window geometry */
 	if (v0->active &&
 	    v0->cur_fourcc == fourcc &&
+	    v0->cur_modifier == modifier &&
 	    v0->cur_pitch == pitch &&
 	    v0->cur_src_w == src_w && v0->cur_src_h == src_h &&
 	    v0->cur_h_crop == h_crop &&
 	    v0->cur_x1 == x1 && v0->cur_y1 == y1 &&
 	    v0->cur_x2 == x2 && v0->cur_y2 == y2) {
-		if (v0->cur_y_addr != y_addr || v0->cur_uv_addr != uv_addr) {
+		if (v0->cur_hdr_mode != hdr_mode ||
+		    v0->cur_tmo_source_nits != tmo_src_nits ||
+		    v0->cur_tmo_target_nits != tmo_dst_nits) {
+			mso9385_hdrip_apply(gop, hdr_mode, tmo_src_nits,
+					    tmo_dst_nits, false);
+			v0->cur_hdr_mode = hdr_mode;
+			v0->cur_tmo_source_nits = tmo_src_nits;
+			v0->cur_tmo_target_nits = tmo_dst_nits;
+		}
+		if (v0->cur_y_addr != y_addr || v0->cur_uv_addr != uv_addr ||
+		    v0->cur_y_lsb_addr != y_lsb_addr ||
+		    v0->cur_uv_lsb_addr != uv_lsb_addr) {
 			u32 y_w = (u32)(y_addr >> 3);
 			u32 uv_w = (u32)(uv_addr >> 3);
 
@@ -2610,10 +3375,22 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 			riu_write(mvop, MVOP_Y_ADDR_HI, (y_w >> 16) & 0x1fff);
 			riu_write(mvop, MVOP_UV_ADDR_LO, uv_w & 0xffff);
 			riu_write(mvop, MVOP_UV_ADDR_HI, (uv_w >> 16) & 0x1fff);
-			riu_write(mvop, MVOP_LOAD_REG, MVOP_LOAD_PULSE);
-			riu_write(mvop, MVOP_LOAD_REG, 0);
+			if (is_10bit) {
+				u32 yl_w = (u32)(y_lsb_addr >> 3);
+				u32 uvl_w = (u32)(uv_lsb_addr >> 3);
+
+				riu_write(mvop, MVOP_Y_LSB_LO, yl_w & 0xffff);
+				riu_write(mvop, MVOP_Y_LSB_HI, (yl_w >> 16) & 0x1fff);
+				riu_write(mvop, MVOP_UV_LSB_LO, uvl_w & 0xffff);
+				riu_write(mvop, MVOP_UV_LSB_HI, (uvl_w >> 16) & 0x1fff);
+			}
+			riu_update_bits(mvop, MVOP_LOAD_REG, MVOP_LOAD_PULSE,
+					MVOP_LOAD_PULSE);
+			riu_update_bits(mvop, MVOP_LOAD_REG, MVOP_LOAD_PULSE, 0);
 			v0->cur_y_addr = y_addr;
 			v0->cur_uv_addr = uv_addr;
+			v0->cur_y_lsb_addr = y_lsb_addr;
+			v0->cur_uv_lsb_addr = uv_lsb_addr;
 		}
 		return;
 	}
@@ -2624,15 +3401,22 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 		return;
 	}
 
-	/* 1. MVOP synth clock & IPMUX routing: MVOP Main -> IPMUX -> IDCLK2 -> SC0 FBL */
+	/* 1. MVOP synth/320M clock & IPMUX routing: MVOP Main -> IPMUX -> IDCLK2 -> SC0 FBL */
 	riu_write(gop->clk_base, CLKGEN0_MVOP_SRAM, 0x0000);
-	riu_update_bits(gop->clk_base, CLKGEN0_MVOP_DC0, 0x001f, CLKGEN0_DC0_SYNTH);
-	riu_write(gop->clk_base, CLKGEN0_MVOP_SYNTH_LO, synth & 0xffff);
-	riu_write(gop->clk_base, CLKGEN0_MVOP_SYNTH_HI, (synth >> 16) & 0xffff);
-	riu_update_bits(gop->clk_base, CLKGEN0_MVOP_SYNTH_CTL,
-			CLKGEN0_MVOP_SYNTH_UPD, CLKGEN0_MVOP_SYNTH_UPD);
-	riu_update_bits(gop->clk_base, CLKGEN0_MVOP_SYNTH_CTL,
-			CLKGEN0_MVOP_SYNTH_UPD, 0);
+	if (synth) {
+		riu_update_bits(gop->clk_base, CLKGEN0_MVOP_DC0, 0x001f,
+				CLKGEN0_DC0_SYNTH);
+		riu_write(gop->clk_base, CLKGEN0_MVOP_SYNTH_LO, synth & 0xffff);
+		riu_write(gop->clk_base, CLKGEN0_MVOP_SYNTH_HI,
+			  (synth >> 16) & 0xffff);
+		riu_update_bits(gop->clk_base, CLKGEN0_MVOP_SYNTH_CTL,
+				CLKGEN0_MVOP_SYNTH_UPD, CLKGEN0_MVOP_SYNTH_UPD);
+		riu_update_bits(gop->clk_base, CLKGEN0_MVOP_SYNTH_CTL,
+				CLKGEN0_MVOP_SYNTH_UPD, 0);
+	} else {
+		riu_update_bits(gop->clk_base, CLKGEN0_MVOP_DC0, 0x001f,
+				CLKGEN0_DC0_345M);
+	}
 	riu_update_bits(gop->clk_base, CLKGEN0_SYNTH_55,
 			CLKGEN0_IDCLK2_MASK, CLKGEN0_IDCLK2_MVOP);
 	riu_update_bits(gop->clk_base, CLKGEN0_FICLK,
@@ -2640,18 +3424,30 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	riu_update_bits(gop->ipmux_base, IPMUX_MAIN_SEL,
 			IPMUX_MAIN_MASK, IPMUX_MAIN_MVOP);
 
-	/* 2. Configure MVOP Main in linear DRAM + XC TimingFromXC handshake mode */
+	/* 2. Configure MVOP Main in linear/tiled DRAM + XC TimingFromXC handshake mode */
 	riu_update_bits(mvop, MVOP_CTRL, MVOP_CTRL_EN, 0);
 	riu_write(mvop, MVOP_DC_CTRL, MVOP_DC_INIT | MVOP_DC_MIU_MASK);
 	riu_update_bits(mvop, MVOP_INIT_3B, 0x10ff,
 			MVOP_INIT_3B_DEF | MVOP_INIT_3B_HS);
 	riu_update_bits(mvop, MVOP_RGB_FMT, 0x0300, 0x0000);
-	riu_update_bits(mvop, MVOP_OUT_FMT, BIT(8), 0x0000);
-	riu_update_bits(mvop, MVOP_CTRL_28, BIT(6), 0x0000);
-	riu_update_bits(mvop, MVOP_420_CTRL, 0xc000, 0x0000);
+	riu_update_bits(mvop, MVOP_OUT_FMT, BIT(8) | MVOP_OUT_10B_MASK,
+			is_10bit ? MVOP_OUT_10B_EN : 0x0000);
+	riu_update_bits(mvop, MVOP_EVD_10B, MVOP_EVD_10B_Y | MVOP_EVD_10B_UV,
+			is_10bit ? (MVOP_EVD_10B_Y | MVOP_EVD_10B_UV) : 0x0000);
+	riu_update_bits(mvop, MVOP_EVD_LSB_CTRL, MVOP_EVD_LSB_MASK,
+			is_10bit ? MVOP_EVD_LSB_10B : MVOP_EVD_LSB_8B);
+	riu_update_bits(mvop, MVOP_LOAD_REG, MVOP_LOAD_TILE_16X32,
+			tile_16x32 ? MVOP_LOAD_TILE_16X32 : 0x0000);
+	riu_update_bits(mvop, MVOP_CTRL_28,
+			MVOP_CTRL_28_EVD_32X16 | MVOP_CTRL_28_TILE_32X32 | BIT(6),
+			tile_32x16 ? MVOP_CTRL_28_EVD_32X16 : 0x0000);
+	riu_update_bits(mvop, MVOP_420_CTRL, 0xc0ff,
+			(is_4k2p && !is_422) ? 0x8000 : 0x0000);
 	riu_update_bits(mvop, MVOP_CTRL_56, BIT(6), 0x0000);
-	riu_update_bits(mvop, MVOP_420_BW_CTRL, BIT(0), 0x0000);
-	riu_update_bits(mvop, MVOP_4K2P_CTRL, MVOP_4K2P_EN, 0x0000);
+	riu_update_bits(mvop, MVOP_420_BW_CTRL, BIT(0),
+			(is_4k2p && !is_422) ? BIT(0) : 0x0000);
+	riu_update_bits(mvop, MVOP_4K2P_CTRL, MVOP_4K2P_EN,
+			is_4k2p ? MVOP_4K2P_EN : 0x0000);
 
 	vb_half = max_t(u16, 1, ((vimg > 1 ? (vimg - 1) : 0) >> 1) + 1);
 	hs_vtt = (vtotal > 30) ? (vtotal - 30) : 1;
@@ -2678,7 +3474,8 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	riu_write(mvop, MVOP_PAT_BG, pat_bg);
 	riu_write(mvop, MVOP_BG_UV, MVOP_BG_UV_NEUTRAL);
 
-	in_cfg = MVOP_IN_DRAM | MVOP_IN_PROG | MVOP_IN_LINEAR |
+	in_cfg = MVOP_IN_DRAM | MVOP_IN_PROG |
+		 ((tile_16x32 || tile_32x16) ? 0 : MVOP_IN_LINEAR) |
 		 (is_422 ? (MVOP_IN_422 | MVOP_IN_422_PACK) : 0) |
 		 ((pitch_words & 0xff) << 8);
 	riu_write(mvop, MVOP_INPUT_CFG, in_cfg);
@@ -2689,34 +3486,49 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	riu_write(mvop, MVOP_Y_ADDR_HI, (u32)(y_addr >> 19) & 0x1fff);
 	riu_write(mvop, MVOP_UV_ADDR_LO, (u32)(uv_addr >> 3) & 0xffff);
 	riu_write(mvop, MVOP_UV_ADDR_HI, (u32)(uv_addr >> 19) & 0x1fff);
+	if (is_10bit) {
+		riu_write(mvop, MVOP_Y_LSB_LO, (u32)(y_lsb_addr >> 3) & 0xffff);
+		riu_write(mvop, MVOP_Y_LSB_HI, (u32)(y_lsb_addr >> 19) & 0x1fff);
+		riu_write(mvop, MVOP_UV_LSB_LO, (u32)(uv_lsb_addr >> 3) & 0xffff);
+		riu_write(mvop, MVOP_UV_LSB_HI, (u32)(uv_lsb_addr >> 19) & 0x1fff);
+	}
 	riu_write(mvop, MVOP_HSIZE, fetch_w);
 	riu_write(mvop, MVOP_VSIZE, src_h);
 
-	/* 3. Program SC_BK01 IP1 capture window (native YCbCr 4:4:4) */
+	/* 3. Program SC_BK01 IP1 capture window (native YCbCr 4:4:4, 1P or 2P) */
 	riu_update_bits(sc_bk01, SC_BK01_INPUT_SRC, 0x048f, SC_BK01_SRC_MVOP);
 	riu_write(sc_bk01, SC_BK01_CAP_VSTR, 0);
 	riu_write(sc_bk01, SC_BK01_CAP_HSTR, h_crop);
 	riu_write(sc_bk01, SC_BK01_CAP_VSIZE, src_h);
-	riu_write(sc_bk01, SC_BK01_CAP_HSIZE, src_w);
+	riu_write(sc_bk01, SC_BK01_CAP_HSIZE,
+		  src_w | (is_4k2p ? SC_BK01_CAP_2P_EN : 0));
+	riu_update_bits(sc_bk01, SC_BK01_2P_CTRL, 0x0007,
+			is_4k2p ? 0x0001 : 0x0000);
 
 	/* 4. Program SC_BK02 IP2 CSC bypass, handshake & pre-scaling */
 	riu_update_bits(sc_bk02, SC_BK02_CSC_CTRL, SC_BK02_CSC_EN, 0);
 	riu_update_bits(sc_bk02, SC_BK02_CSC_40, SC_BK02_CSC_40_EN, 0);
 	riu_update_bits(sc_bk02, SC_BK02_HS_MODE, 0x0700, 0x0200);
-	riu_update_bits(sc_bk02, SC_BK02_2P_CTRL, 0xc000, 0x0000);
+	riu_update_bits(sc_bk02, SC_BK02_2P_CTRL, 0xc000,
+			is_4k2p ? (drm_mode_vrefresh(mode) > 33 ? 0x4000 : 0x8000) :
+				  0x0000);
 	riu_update_bits(sc_bk02, SC_BK02_2P_2A, 0x0300, 0x0100);
 	riu_update_bits(sc_bk02, SC_BK02_HANDSHAKE,
 			SC_BK02_HS_MASK, SC_BK02_HS_MVOP);
 	riu_update_bits(sc_bk50, SC_BK50_DATA_PATH, 0x003f, 0x0004);
 	riu_update_bits(sc_bk00, SC_BK00_DATA_PATH, 0x2300, 0x0000);
+	mso9385_hdrip_apply(gop, hdr_mode, tmo_src_nits, tmo_dst_nits, true);
+	v0->cur_hdr_mode = hdr_mode;
+	v0->cur_tmo_source_nits = tmo_src_nits;
+	v0->cur_tmo_target_nits = tmo_dst_nits;
 
 	/*
-	 * SC0 FBL inherently expands horizontal pixels by 2x across the
-	 * IPM/OPM bypass path, so target eff_dst_w = dst_w / 2 in SC_BK02 HSD
-	 * (gives exact 1-pixel sharp output at 1:1 with ratio 0x080000) and
-	 * use SC_BK23 HSP only when upscaling beyond 2x horizontally.
+	 * SC0 FBL runs in 2P width: in 1P MVOP mode it expands horizontal
+	 * pixels by 2x (so target eff_dst_w = dst_w / 2 in SC_BK02 HSD and
+	 * SC_BK23 HSP sees h_after_hsd * 2). In 4K 2P mode IP1/IP2 already
+	 * deliver 2 pixels/clk matching FBL 1:1 (eff_dst_w = dst_w).
 	 */
-	eff_dst_w = dst_w / 2;
+	eff_dst_w = is_4k2p ? dst_w : (dst_w / 2);
 	if (src_w > eff_dst_w) {
 		u32 ratio = (u32)div64_u64((u64)eff_dst_w << 20, src_w);
 
@@ -2763,17 +3575,21 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	riu_write(sc_bk12, SC_BK12_FBL_19, 0x0001);
 	riu_write(sc_bk12, SC_BK12_FBL_25, 0x1010);
 
-	/* 6. Program SC_BK23 HVSP post-scaling (H upscale >2x, V upscale >1x) */
-	if (dst_w > h_after_hsd * 2) {
-		u32 ratio = (u32)DIV_ROUND_CLOSEST_ULL((u64)(h_after_hsd * 2 - 1) << 20,
-						       dst_w - 1);
+	/* 6. Program SC_BK23 HVSP post-scaling */
+	{
+		u16 h_to_hsp = is_4k2p ? h_after_hsd : (h_after_hsd * 2);
 
-		riu_write(sc_bk23, SC_BK23_HSP_LO, ratio & 0xffff);
-		riu_update_bits(sc_bk23, SC_BK23_HSP_HI, 0x01ff,
-				((ratio >> 16) & 0x00ff) | SC_BK23_POSTSCALE_EN);
-	} else {
-		riu_write(sc_bk23, SC_BK23_HSP_LO, 0);
-		riu_update_bits(sc_bk23, SC_BK23_HSP_HI, 0x01ff, 0);
+		if (dst_w > h_to_hsp) {
+			u32 ratio = (u32)DIV_ROUND_CLOSEST_ULL((u64)(h_to_hsp - 1) << 20,
+							       dst_w - 1);
+
+			riu_write(sc_bk23, SC_BK23_HSP_LO, ratio & 0xffff);
+			riu_update_bits(sc_bk23, SC_BK23_HSP_HI, 0x01ff,
+					((ratio >> 16) & 0x00ff) | SC_BK23_POSTSCALE_EN);
+		} else {
+			riu_write(sc_bk23, SC_BK23_HSP_LO, 0);
+			riu_update_bits(sc_bk23, SC_BK23_HSP_HI, 0x01ff, 0);
+		}
 	}
 
 	if (src_h < dst_h) {
@@ -2813,10 +3629,10 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	riu_write(mvop, MVOP_CTRL,
 		  MVOP_CTRL_EN | MVOP_CTRL_HANDSHAKE | MVOP_CTRL_60P);
 	riu_write(mvop, MVOP_DC_CTRL, MVOP_DC_INIT);
-	riu_write(mvop, MVOP_LOAD_REG, MVOP_LOAD_PULSE);
-	riu_write(mvop, MVOP_LOAD_REG, 0);
-	riu_write(mvop, MVOP_LOAD_REG, MVOP_LOAD_FORCE);
-	riu_write(mvop, MVOP_LOAD_REG, 0);
+	riu_update_bits(mvop, MVOP_LOAD_REG, MVOP_LOAD_PULSE, MVOP_LOAD_PULSE);
+	riu_update_bits(mvop, MVOP_LOAD_REG, MVOP_LOAD_PULSE, 0);
+	riu_update_bits(mvop, MVOP_LOAD_REG, MVOP_LOAD_FORCE, MVOP_LOAD_FORCE);
+	riu_update_bits(mvop, MVOP_LOAD_REG, MVOP_LOAD_FORCE, 0);
 
 	riu_write(sc_bk2f, SC_BK2F_FRAME_COLOR_YV, SC_BK2F_YUV_BLACK);
 	riu_update_bits(sc_bk2f, SC_BK2F_FRAME_COLOR_U, 0x00ff, 0x0080);
@@ -2836,6 +3652,9 @@ static void mso9385_v0_atomic_update(struct drm_plane *plane,
 	v0->active = true;
 	v0->cur_y_addr = y_addr;
 	v0->cur_uv_addr = uv_addr;
+	v0->cur_y_lsb_addr = y_lsb_addr;
+	v0->cur_uv_lsb_addr = uv_lsb_addr;
+	v0->cur_modifier = modifier;
 	v0->cur_pitch = pitch;
 	v0->cur_fourcc = fourcc;
 	v0->cur_src_w = src_w;
@@ -2855,6 +3674,120 @@ static void mso9385_v0_atomic_disable(struct drm_plane *plane,
 	mso9385_v0_disable_hw(v0->gop);
 }
 
+static void mso9385_v0_plane_reset(struct drm_plane *plane)
+{
+	struct mso9385_v0_plane_state *st;
+
+	if (plane->state) {
+		st = to_mso9385_v0_state(plane->state);
+		__drm_atomic_helper_plane_destroy_state(&st->base);
+		kfree(st);
+		plane->state = NULL;
+	}
+	st = kzalloc(sizeof(*st), GFP_KERNEL);
+	if (st) {
+		st->tmo_source_nits = 1000;
+		__drm_atomic_helper_plane_reset(plane, &st->base);
+	}
+}
+
+static struct drm_plane_state *
+mso9385_v0_plane_duplicate_state(struct drm_plane *plane)
+{
+	struct mso9385_v0_plane_state *old = to_mso9385_v0_state(plane->state);
+	struct mso9385_v0_plane_state *copy;
+
+	copy = kzalloc(sizeof(*copy), GFP_KERNEL);
+	if (!copy)
+		return NULL;
+	__drm_atomic_helper_plane_duplicate_state(plane, &copy->base);
+	copy->hdr_mode = old->hdr_mode;
+	copy->tmo_source_nits = old->tmo_source_nits;
+	copy->tmo_target_nits = old->tmo_target_nits;
+	return &copy->base;
+}
+
+static void mso9385_v0_plane_destroy_state(struct drm_plane *plane,
+					   struct drm_plane_state *state)
+{
+	struct mso9385_v0_plane_state *st = to_mso9385_v0_state(state);
+
+	__drm_atomic_helper_plane_destroy_state(&st->base);
+	kfree(st);
+}
+
+static int mso9385_v0_plane_set_property(struct drm_plane *plane,
+					 struct drm_plane_state *state,
+					 struct drm_property *property,
+					 u64 val)
+{
+	struct mso9385_video_plane *v0 = to_mso9385_v0(plane);
+	struct mso9385_v0_plane_state *st = to_mso9385_v0_state(state);
+
+	if (property == v0->gop->v0_hdr_mode_prop) {
+		if (val > MSO9385_HDRIP_SDR_TO_HDR10)
+			return -EINVAL;
+		st->hdr_mode = val;
+		return 0;
+	}
+	if (property == v0->gop->v0_tmo_src_nits_prop) {
+		if (val < 100 || val > 10000)
+			return -EINVAL;
+		st->tmo_source_nits = val;
+		return 0;
+	}
+	if (property == v0->gop->v0_tmo_dst_nits_prop) {
+		if (val > 10000)
+			return -EINVAL;
+		st->tmo_target_nits = val;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static int mso9385_v0_plane_get_property(struct drm_plane *plane,
+					 const struct drm_plane_state *state,
+					 struct drm_property *property,
+					 u64 *val)
+{
+	struct mso9385_video_plane *v0 = to_mso9385_v0(plane);
+	const struct mso9385_v0_plane_state *st =
+		container_of(state, const struct mso9385_v0_plane_state, base);
+
+	if (property == v0->gop->v0_hdr_mode_prop) {
+		*val = st->hdr_mode;
+		return 0;
+	}
+	if (property == v0->gop->v0_tmo_src_nits_prop) {
+		*val = st->tmo_source_nits;
+		return 0;
+	}
+	if (property == v0->gop->v0_tmo_dst_nits_prop) {
+		*val = st->tmo_target_nits;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static const struct drm_plane_funcs mso9385_v0_plane_funcs = {
+	.update_plane = drm_atomic_helper_update_plane,
+	.disable_plane = drm_atomic_helper_disable_plane,
+	.destroy = drm_plane_cleanup,
+	.reset = mso9385_v0_plane_reset,
+	.atomic_duplicate_state = mso9385_v0_plane_duplicate_state,
+	.atomic_destroy_state = mso9385_v0_plane_destroy_state,
+	.atomic_set_property = mso9385_v0_plane_set_property,
+	.atomic_get_property = mso9385_v0_plane_get_property,
+	.format_mod_supported = mso9385_v0_format_mod_supported,
+};
+
+static const struct drm_prop_enum_list mso9385_v0_hdr_mode_enum[] = {
+	{ MSO9385_HDRIP_BYPASS,		"bypass" },
+	{ MSO9385_HDRIP_HDR10_TO_SDR,	"hdr10_to_sdr" },
+	{ MSO9385_HDRIP_HLG_TO_SDR,	"hlg_to_sdr" },
+	{ MSO9385_HDRIP_SDR_TO_HDR10,	"sdr_to_hdr10" },
+};
+
 static const struct drm_plane_helper_funcs mso9385_v0_plane_helper_funcs = {
 	.atomic_check = mso9385_v0_atomic_check,
 	.atomic_update = mso9385_v0_atomic_update,
@@ -2864,8 +3797,16 @@ static const struct drm_plane_helper_funcs mso9385_v0_plane_helper_funcs = {
 static const u32 mso9385_v0_formats[] = {
 	DRM_FORMAT_NV12,
 	DRM_FORMAT_NV21,
+	DRM_FORMAT_P010,
 	DRM_FORMAT_YUYV,
 	DRM_FORMAT_YVYU,
+};
+
+static const u64 mso9385_v0_modifiers[] = {
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_MSTAR_16X32,
+	DRM_FORMAT_MOD_MSTAR_32X16,
+	DRM_FORMAT_MOD_INVALID,
 };
 
 /* -------------------------------------------------------------------------
@@ -3062,7 +4003,7 @@ static void mso9385_plane_atomic_update(struct drm_plane *plane,
 		riu_write(sub0, GOP0_MASK_0C, (src_w != dst_w) ? x2 : 0xffff);
 		riu_write(sub0, GOP0_MASK_0D, 0xffff);
 		riu_write(sub0, GOP0_STRETCH_VDST,
-			  (src_h != dst_h) ? dst_h : 0x0fff);
+			  (src_h != dst_h) ? y2 : 0x0fff);
 
 		riu_write(gwin, GWIN0_HSTR, 0);
 		riu_write(gwin, GWIN0_HEND, src_w);
@@ -3208,13 +4149,20 @@ static irqreturn_t mso9385_vsync_isr(int irq, void *dev_id)
 	drm_crtc_handle_vblank(&gop->crtc);
 
 	if (gop->vblank_enabled) {
-		/* Guard against level-stuck VSync line during pulse width */
+		/* Guard against level-stuck VSync line across multiple acks */
 		if (riu_read(gop0_0, GOP0_INT_CTRL) & GOP0_INT_VSYNC_STAT) {
-			gop->vsync_irq_broken = true;
-			gop->vblank_enabled = false;
-			dev_dbg(gop->drm.dev,
-				"GOP0 VSync level stays high on ack, falling back to immediate vblank events\n");
+			if (++gop->vsync_stuck_cnt >= 3) {
+				gop->vsync_irq_broken = true;
+				gop->vblank_enabled = false;
+				dev_dbg(gop->drm.dev,
+					"GOP0 VSync level stays high on ack, falling back to immediate vblank events\n");
+			} else {
+				riu_update_bits(gop0_0, GOP0_INT_CTRL,
+						GOP0_INT_VSYNC_MASK | GOP0_INT_OTHER_MASK,
+						GOP0_INT_OTHER_MASK);
+			}
 		} else {
+			gop->vsync_stuck_cnt = 0;
 			riu_update_bits(gop0_0, GOP0_INT_CTRL,
 					GOP0_INT_VSYNC_MASK | GOP0_INT_OTHER_MASK,
 					GOP0_INT_OTHER_MASK);
@@ -3236,6 +4184,78 @@ static void mso9385_hdmi_link_bad_work(struct work_struct *work)
 
 static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
 					u64 tmds_char_rate);
+static void mso9385_hdmi_clear_packets(struct mso9385_gop *gop);
+
+static int mso9385_hdmi_write_infoframe(struct drm_connector *connector,
+					enum hdmi_infoframe_type type,
+					const u8 *buffer, size_t len);
+static int mso9385_hdmi_clear_infoframe(struct drm_connector *connector,
+					enum hdmi_infoframe_type type);
+
+static int mso9385_hdmi_write_dv_vsif(struct drm_connector *connector,
+				      const struct drm_display_mode *mode,
+				      u8 dv_mode)
+{
+	u8 buf[4 + 0x1b] = {};
+	size_t len;
+	u8 hdmi_vic = 0;
+	unsigned int i, sum = 0;
+
+	if (dv_mode == 2) {
+		/*
+		 * Dolby VSIF (OUI 0x00D046, length 0x1b): Standard TV-Led
+		 * Dolby Vision (Dolby_Vision_Signal=1, Low_Latency=0).
+		 */
+		len = 4 + 0x1b;
+		buf[0] = HDMI_INFOFRAME_TYPE_VENDOR;
+		buf[1] = 1;
+		buf[2] = 0x1b;
+		buf[4] = 0x46;
+		buf[5] = 0xd0;
+		buf[6] = 0x00;
+		buf[7] = 0x01;
+	} else {
+		/*
+		 * Standard TV-Led Dolby Vision (RGB 8-bit tunneling) uses an
+		 * HDMI 1.4b VSIF with length 0x18 (24 bytes), OUI 0x000C03,
+		 * optional 4K HDMI_VIC, and zero padding.
+		 */
+		len = 4 + 0x18;
+		switch (drm_match_cea_mode(mode)) {
+		case 95:
+			hdmi_vic = 1; /* 3840x2160@30 */
+			break;
+		case 94:
+			hdmi_vic = 2; /* 3840x2160@25 */
+			break;
+		case 93:
+			hdmi_vic = 3; /* 3840x2160@24 */
+			break;
+		case 98:
+			hdmi_vic = 4; /* 4096x2160@24 */
+			break;
+		default:
+			break;
+		}
+		buf[0] = HDMI_INFOFRAME_TYPE_VENDOR;
+		buf[1] = 1;
+		buf[2] = 0x18;
+		buf[4] = 0x03;
+		buf[5] = 0x0c;
+		buf[6] = 0x00;
+		if (hdmi_vic) {
+			buf[7] = 0x20;
+			buf[8] = hdmi_vic;
+		}
+	}
+	for (i = 0; i < len; i++)
+		sum += buf[i];
+	buf[3] = (u8)(256 - (sum & 0xff));
+
+	return mso9385_hdmi_write_infoframe(connector,
+					    HDMI_INFOFRAME_TYPE_VENDOR,
+					    buf, len);
+}
 
 static void mso9385_crtc_atomic_enable(struct drm_crtc *crtc,
 				       struct drm_atomic_state *state)
@@ -3259,9 +4279,11 @@ static void mso9385_crtc_atomic_enable(struct drm_crtc *crtc,
 		mso9385_hdmi_program_clocks(gop, mode, conn_state, &synth, &div);
 		mso9385_sc_program_timing(gop, mode,
 					  conn_state->hdmi.output_format == HDMI_COLORSPACE_YUV420);
+		mso9385_hdrip_set_dither(gop, conn_state->hdmi.output_bpc);
 		mso9385_hdmi_program_tx(gop, mode, conn_state, synth, div);
 	}
 
+	mso9385_gop_hdr_disable(gop);
 	mso9385_gop_hw_init(gop, mode, conn_state);
 	mso9385_v0_disable_hw(gop);
 
@@ -3273,12 +4295,16 @@ static void mso9385_crtc_atomic_enable(struct drm_crtc *crtc,
 	mso9385_gop_hdr_apply(gop, conn_state, mode);
 
 	if (gop->has_full_hdmitx) {
+		struct mso9385_crtc_state *mc_state =
+			to_mso9385_crtc_state(crtc_state);
 		void __iomem *pkt = gop->hdmitx_base + HDMITX_PKT_OFF;
-		bool hdmi = gop->connector.display_info.is_hdmi;
-		bool dc = conn_state->hdmi.output_bpc == 10 &&
-			  conn_state->hdmi.output_format != HDMI_COLORSPACE_YUV422;
-		int ret = mso9385_hdmi_set_scdc(gop, conn_state->hdmi.tmds_char_rate >
-						      MSO9385_HDMI_SCDC_RATE);
+		bool hdmi = mso9385_hdmi_is_hdmi(gop);
+		bool high_tmds = conn_state->hdmi.tmds_char_rate >
+				 MSO9385_HDMI_SCDC_RATE;
+		u8 dc_bpc = mso9385_hdmi_dc_bpc(conn_state);
+		u16 gcp_cd = dc_bpc == 12 ? HDMITX_GCP_CD_36 :
+			     dc_bpc == 10 ? HDMITX_GCP_CD_30 : 0;
+		int ret = mso9385_hdmi_set_scdc(gop, high_tmds);
 
 		/*
 		 * Enable TMDS and pulse HDMITX_HDCP_CTRL_05 BEFORE writing
@@ -3287,14 +4313,32 @@ static void mso9385_crtc_atomic_enable(struct drm_crtc *crtc,
 		 */
 		if (!ret) {
 			mso9385_hdmi_set_tmds_on(gop, true);
+			if (high_tmds)
+				mso9385_hdmi_check_scdc_lock(gop);
 			mso9385_hdmi_audio_apply_tx(gop,
 						    conn_state->hdmi.tmds_char_rate);
 			riu_update_bits(pkt, HDMITX_PKT_GCP_DEPTH, 0x010f,
-					hdmi && dc ? HDMITX_GCP_CD_30 : 0);
+					hdmi ? gcp_cd : 0);
 			riu_update_bits(pkt, HDMITX_PKT_GCP_CTRL, 0x007f,
 					hdmi ? HDMITX_GCP_CLEAR_AVMUTE_CYCLIC : 0);
 			ret = drm_atomic_helper_connector_hdmi_update_infoframes(&gop->connector,
 										 state);
+			if (!ret && hdmi && mc_state->dv_hdmi_mode) {
+				/*
+				 * Open-source TV-Led Dolby Vision tunneling:
+				 * suppress any static HDR DRM InfoFrame and
+				 * emit the DV VSIF (1=HDMI 1.4b, 2=Dolby).
+				 */
+				mso9385_hdmi_clear_infoframe(&gop->connector,
+							     HDMI_INFOFRAME_TYPE_DRM);
+				ret = mso9385_hdmi_write_dv_vsif(&gop->connector,
+								 mode,
+								 mc_state->dv_hdmi_mode);
+				if (!ret)
+					dev_info(gop->drm.dev,
+						 "HDMI Dolby Vision VSIF enabled (mode=%u)\n",
+						 mc_state->dv_hdmi_mode);
+			}
 		}
 		WRITE_ONCE(gop->link_failed, ret != 0);
 		if (ret) {
@@ -3347,6 +4391,8 @@ static void mso9385_crtc_atomic_disable(struct drm_crtc *crtc,
 	if (gop->has_full_hdmitx) {
 		mso9385_hdmi_set_video_mute(gop, true);
 		mso9385_hdmi_set_tmds_on(gop, false);
+		mso9385_hdmi_clear_packets(gop);
+		mso9385_hdmi_set_scdc(gop, false);
 	}
 
 	spin_lock_irqsave(&gop->drm.event_lock, flags);
@@ -3387,6 +4433,92 @@ static void mso9385_crtc_atomic_flush(struct drm_crtc *crtc,
 	spin_unlock_irqrestore(&gop->drm.event_lock, flags);
 }
 
+static void mso9385_crtc_reset(struct drm_crtc *crtc)
+{
+	struct mso9385_crtc_state *state;
+
+	if (crtc->state) {
+		state = to_mso9385_crtc_state(crtc->state);
+		drm_property_blob_put(state->dv_metadata);
+		__drm_atomic_helper_crtc_destroy_state(&state->base);
+		kfree(state);
+		crtc->state = NULL;
+	}
+	state = kzalloc(sizeof(*state), GFP_KERNEL);
+	if (state)
+		__drm_atomic_helper_crtc_reset(crtc, &state->base);
+}
+
+static struct drm_crtc_state *
+mso9385_crtc_atomic_duplicate_state(struct drm_crtc *crtc)
+{
+	struct mso9385_crtc_state *old = to_mso9385_crtc_state(crtc->state);
+	struct mso9385_crtc_state *copy;
+
+	copy = kzalloc(sizeof(*copy), GFP_KERNEL);
+	if (!copy)
+		return NULL;
+	__drm_atomic_helper_crtc_duplicate_state(crtc, &copy->base);
+	if (old->dv_metadata)
+		copy->dv_metadata = drm_property_blob_get(old->dv_metadata);
+	copy->dv = old->dv;
+	copy->dv_hdmi_mode = old->dv_hdmi_mode;
+	return &copy->base;
+}
+
+static void mso9385_crtc_atomic_destroy_state(struct drm_crtc *crtc,
+					      struct drm_crtc_state *state)
+{
+	struct mso9385_crtc_state *mc = to_mso9385_crtc_state(state);
+
+	drm_property_blob_put(mc->dv_metadata);
+	__drm_atomic_helper_crtc_destroy_state(state);
+	kfree(mc);
+}
+
+static int mso9385_crtc_atomic_set_property(struct drm_crtc *crtc,
+					    struct drm_crtc_state *state,
+					    struct drm_property *property,
+					    u64 val)
+{
+	struct mso9385_gop *gop = crtc_to_gop(crtc);
+	struct mso9385_crtc_state *mc = to_mso9385_crtc_state(state);
+	struct drm_property_blob *blob;
+
+	if (property != gop->dv_metadata_prop)
+		return -EINVAL;
+	if (!val) {
+		drm_property_blob_put(mc->dv_metadata);
+		mc->dv_metadata = NULL;
+		return 0;
+	}
+	blob = drm_property_lookup_blob(crtc->dev, val);
+	if (!blob)
+		return -EINVAL;
+	if (mc->dv_metadata != blob) {
+		drm_property_blob_put(mc->dv_metadata);
+		mc->dv_metadata = blob;
+	} else {
+		drm_property_blob_put(blob);
+	}
+	return 0;
+}
+
+static int mso9385_crtc_atomic_get_property(struct drm_crtc *crtc,
+					    const struct drm_crtc_state *state,
+					    struct drm_property *property,
+					    u64 *val)
+{
+	struct mso9385_gop *gop = crtc_to_gop(crtc);
+	const struct mso9385_crtc_state *mc =
+		container_of(state, const struct mso9385_crtc_state, base);
+
+	if (property != gop->dv_metadata_prop)
+		return -EINVAL;
+	*val = mc->dv_metadata ? mc->dv_metadata->base.id : 0;
+	return 0;
+}
+
 static const struct drm_crtc_helper_funcs mso9385_crtc_helper_funcs = {
 	.atomic_enable = mso9385_crtc_atomic_enable,
 	.atomic_disable = mso9385_crtc_atomic_disable,
@@ -3396,10 +4528,12 @@ static const struct drm_crtc_helper_funcs mso9385_crtc_helper_funcs = {
 static const struct drm_crtc_funcs mso9385_crtc_funcs = {
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
-	.reset = drm_atomic_helper_crtc_reset,
+	.reset = mso9385_crtc_reset,
 	.destroy = drm_crtc_cleanup,
-	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
-	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+	.atomic_duplicate_state = mso9385_crtc_atomic_duplicate_state,
+	.atomic_destroy_state = mso9385_crtc_atomic_destroy_state,
+	.atomic_set_property = mso9385_crtc_atomic_set_property,
+	.atomic_get_property = mso9385_crtc_atomic_get_property,
 	.enable_vblank = mso9385_crtc_enable_vblank,
 	.disable_vblank = mso9385_crtc_disable_vblank,
 };
@@ -3408,7 +4542,7 @@ static const struct drm_crtc_funcs mso9385_crtc_funcs = {
  * HDMI 2.0b Connector (HPD, EDID, Color Format, CSC, AVI/VSIF InfoFrames)
  * ------------------------------------------------------------------------- */
 
-static int mso9385_hdmi_read_hpd(struct mso9385_gop *gop)
+static int mso9385_hdmi_read_hpd_raw(struct mso9385_gop *gop)
 {
 	if (gop->hpd_gpio)
 		return gpiod_get_value_cansleep(gop->hpd_gpio);
@@ -3423,34 +4557,144 @@ static int mso9385_hdmi_read_hpd(struct mso9385_gop *gop)
 	return true;
 }
 
+static int mso9385_hdmi_read_hpd(struct mso9385_gop *gop,
+				 enum drm_connector_status prev_status)
+{
+	int first, second, i;
+
+	first = mso9385_hdmi_read_hpd_raw(gop);
+	if (first < 0)
+		return first;
+
+	/* Skip debounce sleep when polling sees no edge transition. */
+	if (prev_status != connector_status_unknown &&
+	    !!first == (prev_status == connector_status_connected))
+		return first;
+
+	/* Debounce mechanical plug/unplug bounce across two matching samples. */
+	for (i = 0; i < 4; i++) {
+		msleep(20);
+		second = mso9385_hdmi_read_hpd_raw(gop);
+		if (second < 0)
+			return second;
+		if (second == first)
+			return second;
+		first = second;
+	}
+
+	return first;
+}
+
+static int mso9385_hdmi_read_rx_sense(struct mso9385_gop *gop)
+{
+	void __iomem *atop;
+
+	if (!gop->has_full_hdmitx)
+		return -ENODEV;
+
+	atop = gop->hdmitx_base + HDMITX_ATOP_OFF;
+	return !(riu_read(atop, HDMITX_ATOP_RX_SENSE) &
+		 HDMITX_ATOP_RX_NO_SENSE);
+}
+
+static void mso9385_hdmi_clear_packets(struct mso9385_gop *gop)
+{
+	void __iomem *pkt = gop->hdmitx_base + HDMITX_PKT_OFF;
+
+	/* Stop stale InfoFrames/ACR/GCP and HDR DRM InfoFrame state. */
+	riu_update_bits(pkt, HDMITX_PKT_EN,
+			HDMITX_PKT_EN_MASTER | HDMITX_PKT_EN_AVI |
+			HDMITX_PKT_EN_AUDIO | HDMITX_PKT_EN_SPD |
+			HDMITX_PKT_EN_VSIF, 0);
+	riu_update_bits(pkt, HDMITX_PKT_AVI_HDR, HDMITX_PKT_ACR_EN, 0);
+	riu_update_bits(pkt, HDMITX_PKT_AVI_CSUM, HDMITX_PKT_IF_EN_CYCLIC, 0);
+	riu_update_bits(pkt, HDMITX_PKT_AUD_CSUM, HDMITX_PKT_IF_EN_CYCLIC, 0);
+	riu_update_bits(pkt, HDMITX_PKT_SPD_CSUM, HDMITX_PKT_IF_EN_CYCLIC, 0);
+	riu_update_bits(pkt, HDMITX_PKT_VSIF_CSUM, HDMITX_PKT_IF_EN_CYCLIC, 0);
+	riu_update_bits(pkt, HDMITX_PKT_GCP_DEPTH, 0x010f, 0);
+	riu_update_bits(pkt, HDMITX_PKT_GCP_CTRL, 0x007f, 0);
+	if (gop->hdmitx_hdr_base) {
+		riu_write(gop->hdmitx_hdr_base, HDMITX_HDR_CTRL, 0);
+		riu_write(gop->hdmitx_hdr_base, HDMITX_HDR_CSUM, 0);
+	}
+}
+
+static void mso9385_hdmi_reset_on_unplug(struct mso9385_gop *gop)
+{
+	void __iomem *misc = gop->hdmitx_base + HDMITX_MISC_OFF;
+	void __iomem *pkt = gop->hdmitx_base + HDMITX_PKT_OFF;
+	void __iomem *atop = gop->hdmitx_base + HDMITX_ATOP_OFF;
+	unsigned long flags;
+
+	WRITE_ONCE(gop->link_failed, false);
+	mso9385_hdmi_set_video_mute(gop, true);
+	mso9385_hdmi_set_tmds_on(gop, false);
+
+	/* Stop stale InfoFrames/ACR/GCP/HDR and clear 1:40 / scrambler state. */
+	mso9385_hdmi_clear_packets(gop);
+	riu_update_bits(atop, HDMITX_ATOP_CLK_RATIO, HDMITX_ATOP_RATIO_1_40, 0);
+	riu_update_bits(misc, HDMITX_MISC_SCRAMBLE, HDMITX_MISC_SCRAMBLE_EN, 0);
+
+	/* Reset packet and top HDMI TX FIFOs (matches MHal_HDMITx_InitSeq). */
+	riu_update_bits(pkt, HDMITX_PKT_MODE,
+			HDMITX_PKT_FIFO_RST, HDMITX_PKT_FIFO_RST);
+	riu_update_bits(pkt, HDMITX_PKT_MODE, HDMITX_PKT_FIFO_RST, 0);
+	riu_update_bits(misc, HDMITX_MISC_RST, 0x0017, 0x0017);
+	riu_update_bits(misc, HDMITX_MISC_RST, 0x0017, 0x0000);
+
+	/* Release DDC lines high in case unplug interrupted a transfer. */
+	spin_lock_irqsave(&gop->ddc.lock, flags);
+	gop->ddc.scl_out = 1;
+	gop->ddc.sda_out = 1;
+	mso9385_ddc_write_lines(&gop->ddc);
+	spin_unlock_irqrestore(&gop->ddc.lock, flags);
+}
+
 static int mso9385_hdmi_detect(struct drm_connector *connector,
 			       struct drm_modeset_acquire_ctx *ctx, bool force)
 {
 	struct mso9385_gop *gop = conn_to_gop(connector);
+	enum drm_connector_status prev_status = connector->status;
 	enum drm_connector_status status;
-	int ret = mso9385_hdmi_read_hpd(gop);
+	int ret = mso9385_hdmi_read_hpd(gop, prev_status);
 
 	if (ret < 0)
 		return connector_status_unknown;
 	status = ret ? connector_status_connected : connector_status_disconnected;
-	if (!force && status == connector->status)
+	if (!force && status == prev_status)
 		return status;
-	if (status != connector->status)
-		dev_info(gop->drm.dev, "HDMI HPD %s\n", drm_get_connector_status_name(status));
+	if (status != prev_status) {
+		int rx_sense = mso9385_hdmi_read_rx_sense(gop);
+
+		if (rx_sense >= 0)
+			dev_info(gop->drm.dev, "HDMI HPD %s (rx_sense=%d)\n",
+				 drm_get_connector_status_name(status), rx_sense);
+		else
+			dev_info(gop->drm.dev, "HDMI HPD %s\n",
+				 drm_get_connector_status_name(status));
+	}
 
 	if (gop->has_full_hdmitx) {
+		if (status == connector_status_disconnected)
+			mso9385_hdmi_reset_on_unplug(gop);
+
+		/* Updates EDID/display_info/SCDC caps before any CRTC reset. */
 		drm_atomic_helper_connector_hdmi_hotplug(connector, status);
+
 		/* An active userspace CRTC may outlive the unplug. Re-negotiate the
 		 * new sink, including its EDID limits, before sending scrambled data.
 		 */
 		if (status == connector_status_connected &&
-		    connector->status == connector_status_disconnected && connector->state->crtc) {
+		    prev_status != connector_status_connected &&
+		    connector->state->crtc) {
 			struct drm_crtc *crtc = connector->state->crtc;
 
 			ret = drm_modeset_lock(&crtc->mutex, ctx);
 			if (ret)
 				return ret;
 			if (crtc->state->active) {
+				WRITE_ONCE(gop->link_failed, false);
+				connector->state->link_status = DRM_MODE_LINK_STATUS_GOOD;
 				ret = drm_atomic_helper_reset_crtc(crtc, ctx);
 				if (ret == -EDEADLK)
 					return ret;
@@ -3586,7 +4830,7 @@ static int mso9385_hdmi_write_infoframe(struct drm_connector *connector,
 			riu_write(pkt, HDMITX_PKT_AVI_DATA0 + i,
 				  pb[i * 2] | ((u16)pb[i * 2 + 1] << 8));
 		riu_write(pkt, HDMITX_PKT_AVI_DATA0 + 6,
-			  pb[12] | ((u16)(ver & 0x03) << 8));
+			  pb[12] | ((u16)(ver & 0x07) << 8));
 		riu_write(pkt, HDMITX_PKT_AVI_CSUM,
 			  ((u16)csum << 8) | HDMITX_PKT_IF_EN_CYCLIC);
 		riu_update_bits(pkt, HDMITX_PKT_EN, HDMITX_PKT_EN_AVI,
@@ -3626,6 +4870,8 @@ static int mso9385_hdmi_write_infoframe(struct drm_connector *connector,
 
 		if (avail > sizeof(tmp))
 			avail = sizeof(tmp);
+		if (plen > avail)
+			plen = avail;
 		memcpy(tmp, pb, avail);
 
 		for (i = 0; i < 14; i++)
@@ -3698,10 +4944,30 @@ mso9385_hdmi_mode_valid(struct drm_connector *connector,
 	return status;
 }
 
+static const struct drm_edid *
+mso9385_hdmi_read_edid(struct drm_connector *connector)
+{
+	struct mso9385_gop *gop = conn_to_gop(connector);
+	const struct drm_edid *edid;
+	int attempt;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		edid = drm_edid_read(connector);
+		if (edid)
+			return edid;
+		if (attempt == 2 || mso9385_hdmi_read_hpd_raw(gop) <= 0)
+			break;
+		msleep(30);
+	}
+
+	return NULL;
+}
+
 static const struct drm_connector_hdmi_funcs mso9385_hdmi_funcs = {
 	.tmds_char_rate_valid = mso9385_hdmi_tmds_char_rate_valid,
 	.clear_infoframe = mso9385_hdmi_clear_infoframe,
 	.write_infoframe = mso9385_hdmi_write_infoframe,
+	.read_edid = mso9385_hdmi_read_edid,
 };
 
 static int mso9385_hdmi_atomic_check(struct drm_connector *connector,
@@ -3719,6 +4985,13 @@ static int mso9385_hdmi_atomic_check(struct drm_connector *connector,
 		return -EINVAL;
 	if (new->hdr_output_metadata) {
 		const struct hdr_output_metadata *metadata = new->hdr_output_metadata->data;
+		struct drm_crtc_state *cs;
+
+		cs = drm_atomic_get_new_crtc_state(state, &gop->crtc);
+		if (!cs)
+			cs = gop->crtc.state;
+		if (cs && to_mso9385_crtc_state(cs)->dv_metadata)
+			return -EINVAL;
 
 		if (metadata->metadata_type != HDMI_STATIC_METADATA_TYPE1 ||
 		    metadata->hdmi_metadata_type1.metadata_type != HDMI_STATIC_METADATA_TYPE1)
@@ -4483,7 +5756,7 @@ static int mso9385_audio_set_rate(struct mso9385_gop *gop, unsigned int rate,
 		break;
 	case 44100:
 		pll_div = 7837;		/* 345.6 MHz / 44100 */
-		dma_div = 19591;	/* 864.0 MHz / 44100 */
+		dma_div = 19592;	/* round(864.0 MHz / 44100) */
 		break;
 	case 48000:
 		pll_div = 7200;		/* 345.6 MHz / 48000 */
@@ -4491,7 +5764,7 @@ static int mso9385_audio_set_rate(struct mso9385_gop *gop, unsigned int rate,
 		break;
 	case 88200:
 		pll_div = 3918;		/* 345.6 MHz / 88200 */
-		dma_div = 9795;		/* 864.0 MHz / 88200 */
+		dma_div = 9795;		/* 3918 * 2.5 exact match */
 		break;
 	case 96000:
 		pll_div = 3600;		/* 345.6 MHz / 96000 */
@@ -4499,7 +5772,7 @@ static int mso9385_audio_set_rate(struct mso9385_gop *gop, unsigned int rate,
 		break;
 	case 176400:
 		pll_div = 1959;		/* 345.6 MHz / 176400 */
-		dma_div = 4897;		/* 864.0 MHz / 176400 */
+		dma_div = 4898;		/* round(864.0 MHz / 176400) */
 		break;
 	case 192000:
 		pll_div = 1800;		/* 345.6 MHz / 192000 */
@@ -4510,7 +5783,7 @@ static int mso9385_audio_set_rate(struct mso9385_gop *gop, unsigned int rate,
 	}
 
 	pairs = max(channels >> 1, 1U);
-	dma_div = max_t(u16, dma_div / pairs, 1);
+	dma_div = max_t(u16, DIV_ROUND_CLOSEST(dma_div, pairs), 1);
 
 	/* Program Audio PLL divider (sets HDMI-TX I2S MCLK/BCLK/LRCLK) */
 	mso9385_aud_wb(gop, 0x112c9e, 0xff, pll_div & 0xff);
@@ -4571,8 +5844,8 @@ static void mso9385_audio_set_nonpcm(struct mso9385_gop *gop, bool nonpcm)
 	mutex_unlock(&aud->init_lock);
 }
 
-static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
-					u64 tmds_char_rate)
+static void mso9385_hdmi_audio_apply_tx_locked(struct mso9385_gop *gop,
+					       u64 tmds_char_rate)
 {
 	void __iomem *pkt = gop->hdmitx_base + HDMITX_PKT_OFF;
 	void __iomem *hdcp = gop->hdmitx_base + HDMITX_HDCP_OFF;
@@ -4586,17 +5859,22 @@ static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
 	if (!tmds_char_rate)
 		tmds_char_rate = 148500000ULL;
 
-	drm_hdmi_acr_get_n_cts(tmds_char_rate, aud->tx_rate, &n, &cts);
+	drm_hdmi_acr_get_n_cts(tmds_char_rate,
+			       aud->tx_hbr ? 192000 : aud->tx_rate, &n, &cts);
 
-	ch_bits = (aud->tx_channels > 2) ? HDMITX_AUD_CH_8CH : HDMITX_AUD_CH_2CH;
+	ch_bits = (aud->tx_hbr || aud->tx_channels > 2) ?
+		  HDMITX_AUD_CH_8CH : HDMITX_AUD_CH_2CH;
 	riu_update_bits(hdcp, HDMITX_HDCP_CTRL_05,
 			HDMITX_AUD_SRC_MASK | HDMITX_AUD_CH_MASK,
-			HDMITX_AUD_SRC_I2S | ch_bits);
+			(aud->tx_hbr ? HDMITX_AUD_SRC_HBR : HDMITX_AUD_SRC_I2S) |
+			ch_bits);
 
-	/* IEC 60958 Channel Status bytes */
+	/* IEC 60958 Channel Status bytes (0x09 = 768 kHz HBR) */
 	riu_write(hdcp, HDMITX_HDCP_CS0,
-		  (aud->tx_nonpcm || (aud->tx_cs0 & BIT(1))) ? 0x0002 : 0x0000);
-	cs1 = ((u16)(aud->tx_cs3 & 0x0f) << 8) | ((aud->tx_channels & 0x0f) << 4);
+		  (aud->tx_nonpcm || aud->tx_hbr || (aud->tx_cs0 & BIT(1))) ?
+		  0x0002 : 0x0000);
+	cs1 = ((u16)((aud->tx_hbr ? 0x09 : (aud->tx_cs3 & 0x0f))) << 8) |
+	      ((aud->tx_channels & 0x0f) << 4);
 	riu_write(hdcp, HDMITX_HDCP_CS1, cs1);
 	riu_write(hdcp, HDMITX_HDCP_CS2, 0x0000);
 
@@ -4615,33 +5893,51 @@ static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
 					HDMITX_AUD_ON_VAL);
 }
 
+static void mso9385_hdmi_audio_apply_tx(struct mso9385_gop *gop,
+					u64 tmds_char_rate)
+{
+	mutex_lock(&gop->audio.init_lock);
+	mso9385_hdmi_audio_apply_tx_locked(gop, tmds_char_rate);
+	mutex_unlock(&gop->audio.init_lock);
+}
+
 static int mso9385_hdmi_audio_prepare(struct drm_connector *connector,
 				      struct hdmi_codec_daifmt *fmt,
 				      struct hdmi_codec_params *hparms)
 {
 	struct mso9385_gop *gop = conn_to_gop(connector);
 	struct mso9385_audio *aud = &gop->audio;
-	u64 tmds_rate = connector->state ? connector->state->hdmi.tmds_char_rate : 0;
+	u64 tmds_rate = 0;
 	bool nonpcm;
 	int ret;
 
 	if (!gop->has_full_hdmitx)
 		return -ENODEV;
 
+	drm_modeset_lock(&gop->drm.mode_config.connection_mutex, NULL);
+	if (connector->state)
+		tmds_rate = connector->state->hdmi.tmds_char_rate;
+	drm_modeset_unlock(&gop->drm.mode_config.connection_mutex);
+
 	nonpcm = (fmt && fmt->bit_fmt == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE) ||
 		 (hparms->iec.status[0] & BIT(1));
-	aud->tx_rate = hparms->sample_rate;
-	aud->tx_channels = hparms->channels;
-	aud->tx_cs0 = hparms->iec.status[0];
-	aud->tx_cs3 = hparms->iec.status[3];
-	aud->tx_active = true;
-
 	mso9385_audio_hw_init(gop);
 	ret = mso9385_audio_set_rate(gop, hparms->sample_rate, hparms->channels);
 	if (ret)
 		return ret;
 	mso9385_audio_set_nonpcm(gop, nonpcm);
-	mso9385_hdmi_audio_apply_tx(gop, tmds_rate);
+
+	mutex_lock(&aud->init_lock);
+	aud->tx_rate = hparms->sample_rate;
+	aud->tx_channels = hparms->channels;
+	aud->tx_hbr = nonpcm && hparms->channels == 8 &&
+		      (hparms->sample_rate == 192000 ||
+		       (hparms->iec.status[3] & 0x0f) == 0x09);
+	aud->tx_cs0 = hparms->iec.status[0];
+	aud->tx_cs3 = hparms->iec.status[3];
+	aud->tx_active = true;
+	mso9385_hdmi_audio_apply_tx_locked(gop, tmds_rate);
+	mutex_unlock(&aud->init_lock);
 
 	return drm_atomic_helper_connector_hdmi_update_audio_infoframe(connector,
 								       &hparms->cea);
@@ -4656,10 +5952,13 @@ static void mso9385_hdmi_audio_shutdown(struct drm_connector *connector)
 		return;
 
 	mso9385_audio_set_nonpcm(gop, false);
+	mutex_lock(&gop->audio.init_lock);
 	gop->audio.tx_active = false;
-	drm_atomic_helper_connector_hdmi_clear_audio_infoframe(connector);
+	gop->audio.tx_hbr = false;
 	riu_update_bits(hdcp, HDMITX_HDCP_CTRL_05,
 			HDMITX_AUD_ON_MASK, HDMITX_AUD_OFF_VAL);
+	mutex_unlock(&gop->audio.init_lock);
+	drm_atomic_helper_connector_hdmi_clear_audio_infoframe(connector);
 }
 
 static int mso9385_hdmi_audio_mute_stream(struct drm_connector *connector,
@@ -4671,9 +5970,11 @@ static int mso9385_hdmi_audio_mute_stream(struct drm_connector *connector,
 	if (!gop->has_full_hdmitx)
 		return 0;
 
+	mutex_lock(&gop->audio.init_lock);
 	gop->audio.tx_muted = enable;
 	riu_update_bits(hdcp, HDMITX_HDCP_CTRL_05, HDMITX_AUD_FIFO_MUTE,
 			enable ? HDMITX_AUD_FIFO_MUTE : 0);
+	mutex_unlock(&gop->audio.init_lock);
 	return 0;
 }
 
@@ -5178,17 +6479,78 @@ static const struct drm_connector_helper_funcs mso9385_hdmi_connector_hfuncs = {
 	.mode_valid = mso9385_hdmi_mode_valid,
 };
 
+static int mso9385_hdmi_fill_modes(struct drm_connector *connector,
+				   uint32_t max_x, uint32_t max_y)
+{
+	/* Keep modes up to the hardware limit instead of fbdev's size. */
+	return drm_helper_probe_single_connector_modes(connector,
+						       connector->dev->mode_config.max_width,
+						       connector->dev->mode_config.max_height);
+}
+
 static const struct drm_connector_funcs mso9385_hdmi_connector_funcs = {
-	.fill_modes = drm_helper_probe_single_connector_modes,
+	.fill_modes = mso9385_hdmi_fill_modes,
 	.force = drm_atomic_helper_connector_hdmi_force,
 	.reset = mso9385_hdmi_connector_reset,
 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
 };
 
+static int mso9385_mode_config_atomic_check(struct drm_device *dev,
+					    struct drm_atomic_state *state)
+{
+	struct mso9385_gop *gop = drm_to_gop(dev);
+	struct drm_crtc_state *cs;
+
+	cs = drm_atomic_get_new_crtc_state(state, &gop->crtc);
+	if (cs) {
+		struct mso9385_crtc_state *old =
+			to_mso9385_crtc_state(gop->crtc.state);
+		struct mso9385_crtc_state *new = to_mso9385_crtc_state(cs);
+		struct drm_connector_state *conn_state;
+
+		new->dv = false;
+		new->dv_hdmi_mode = 0;
+		conn_state = drm_atomic_get_new_connector_state(state,
+								&gop->connector);
+		if (!conn_state && gop->connector.state &&
+		    new->dv_metadata)
+			conn_state = gop->connector.state;
+		if (new->dv_metadata) {
+			if (conn_state && conn_state->hdr_output_metadata)
+				return -EINVAL;
+			if (new->dv_metadata->length == 1) {
+				u8 mode = *(const u8 *)new->dv_metadata->data;
+
+				if (mode != 1 && mode != 2)
+					return -EINVAL;
+				new->dv_hdmi_mode = mode;
+			} else if (new->dv_metadata->length >= MSO9385_DV_META_MIN_LEN &&
+				   new->dv_metadata->length <= MSO9385_DV_META_MAX_LEN) {
+				new->dv = true;
+				new->dv_hdmi_mode = 1;
+			} else {
+				return -EINVAL;
+			}
+		}
+		if (new->dv != old->dv ||
+		    new->dv_hdmi_mode != old->dv_hdmi_mode) {
+			cs->mode_changed = true;
+			if (gop->has_full_hdmitx) {
+				conn_state = drm_atomic_get_connector_state(state,
+									    &gop->connector);
+				if (IS_ERR(conn_state))
+					return PTR_ERR(conn_state);
+			}
+		}
+	}
+
+	return drm_atomic_helper_check(dev, state);
+}
+
 static const struct drm_mode_config_funcs mso9385_gop_mode_config_funcs = {
 	.fb_create = drm_gem_fb_create_with_dirty,
-	.atomic_check = drm_atomic_helper_check,
+	.atomic_check = mso9385_mode_config_atomic_check,
 	.atomic_commit = drm_atomic_helper_commit,
 };
 
@@ -5222,9 +6584,16 @@ static void mso9385_atomic_commit_tail(struct drm_atomic_state *state)
 	if (gop->has_full_hdmitx && gop->hdmitx_hdr_base &&
 	    old_conn && new_conn && new_crtc && new_crtc->active &&
 	    !drm_atomic_crtc_needs_modeset(new_crtc) &&
-	    old_conn->hdr_output_metadata != new_conn->hdr_output_metadata)
-		drm_atomic_helper_connector_hdmi_update_infoframes(&gop->connector,
-								   state);
+	    old_conn->hdr_output_metadata != new_conn->hdr_output_metadata) {
+		int ret = drm_atomic_helper_connector_hdmi_update_infoframes(&gop->connector,
+									     state);
+		if (ret) {
+			dev_err_ratelimited(gop->drm.dev,
+					    "HDMI InfoFrame update failed: %d\n", ret);
+			WRITE_ONCE(gop->link_failed, true);
+			schedule_work(&gop->link_bad_work);
+		}
+	}
 
 	if (gop->rgb332_pending) {
 		if (gop->crtc.state && gop->crtc.state->active) {
@@ -5280,7 +6649,7 @@ static void mso9385_hpd_poll_work(struct work_struct *work)
 
 	drm_connector_helper_hpd_irq_event(&gop->connector);
 	if (gop->hpd_irq < 0)
-		schedule_delayed_work(&gop->hpd_work, msecs_to_jiffies(500));
+		schedule_delayed_work(&gop->hpd_work, msecs_to_jiffies(200));
 }
 
 static void __iomem *mso9385_gop_ioremap_name(struct platform_device *pdev,
@@ -5327,10 +6696,20 @@ static int mso9385_gop_probe(struct platform_device *pdev)
 	gop->sc_base = mso9385_gop_ioremap_name(pdev, "sc", false);
 	if (IS_ERR(gop->sc_base))
 		return PTR_ERR(gop->sc_base);
+	{
+		struct resource *sc_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sc");
+
+		if (sc_res && resource_size(sc_res) >= 0x10000)
+			gop->has_hdrip = true;
+	}
 
 	gop->clk_base = mso9385_gop_ioremap_name(pdev, "clkgen", false);
 	if (IS_ERR(gop->clk_base))
 		return PTR_ERR(gop->clk_base);
+
+	gop->clk1_base = mso9385_gop_ioremap_name(pdev, "clkgen1", true);
+	if (IS_ERR(gop->clk1_base))
+		return PTR_ERR(gop->clk1_base);
 
 	/* Full HDMI 2.0b TX / PLL / DDC banks */
 	gop->clk2_base = mso9385_gop_ioremap_name(pdev, "clkgen2", true);
@@ -5360,6 +6739,10 @@ static int mso9385_gop_probe(struct platform_device *pdev)
 	gop->hdmitx_base = mso9385_gop_ioremap_name(pdev, "hdmitx", true);
 	if (IS_ERR(gop->hdmitx_base))
 		return PTR_ERR(gop->hdmitx_base);
+
+	gop->hdmitx_efuse_base = mso9385_gop_ioremap_name(pdev, "hdmitx-efuse", true);
+	if (IS_ERR(gop->hdmitx_efuse_base))
+		return PTR_ERR(gop->hdmitx_efuse_base);
 
 	gop->mvop_base = mso9385_gop_ioremap_name(pdev, "mvop", true);
 	if (IS_ERR(gop->mvop_base))
@@ -5406,6 +6789,14 @@ static int mso9385_gop_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	if (gop->has_hdrip) {
+		gop->hdrip_adl_va = dmam_alloc_coherent(dev, MSO9385_HDRIP_ADL_BYTES,
+							&gop->hdrip_adl_dma,
+							GFP_KERNEL);
+		if (!gop->hdrip_adl_va)
+			gop->has_hdrip = false;
+	}
+
 	mso9385_gop_read_boot_mode(gop);
 
 	if (gop->has_full_hdmitx) {
@@ -5431,10 +6822,10 @@ static int mso9385_gop_probe(struct platform_device *pdev)
 	if (gop->has_mvop) {
 		gop->v0.gop = gop;
 		ret = drm_universal_plane_init(drm, &gop->v0.base, BIT(0),
-					       &mso9385_plane_funcs,
+					       &mso9385_v0_plane_funcs,
 					       mso9385_v0_formats,
 					       ARRAY_SIZE(mso9385_v0_formats),
-					       mso9385_gop_modifiers,
+					       mso9385_v0_modifiers,
 					       DRM_PLANE_TYPE_OVERLAY, "V0");
 		if (ret)
 			return ret;
@@ -5449,6 +6840,28 @@ static int mso9385_gop_probe(struct platform_device *pdev)
 						  BIT(DRM_COLOR_YCBCR_FULL_RANGE),
 						  DRM_COLOR_YCBCR_BT709,
 						  DRM_COLOR_YCBCR_LIMITED_RANGE);
+		if (gop->has_hdrip && gop->clk1_base) {
+			gop->v0_hdr_mode_prop = drm_property_create_enum(
+				drm, 0, "HDR_MODE",
+				mso9385_v0_hdr_mode_enum,
+				ARRAY_SIZE(mso9385_v0_hdr_mode_enum));
+			if (gop->v0_hdr_mode_prop)
+				drm_object_attach_property(&gop->v0.base.base,
+							   gop->v0_hdr_mode_prop,
+							   MSO9385_HDRIP_BYPASS);
+			gop->v0_tmo_src_nits_prop = drm_property_create_range(
+				drm, 0, "TMO_SOURCE_NITS", 100, 10000);
+			if (gop->v0_tmo_src_nits_prop)
+				drm_object_attach_property(&gop->v0.base.base,
+							   gop->v0_tmo_src_nits_prop,
+							   1000);
+			gop->v0_tmo_dst_nits_prop = drm_property_create_range(
+				drm, 0, "TMO_TARGET_NITS", 0, 10000);
+			if (gop->v0_tmo_dst_nits_prop)
+				drm_object_attach_property(&gop->v0.base.base,
+							   gop->v0_tmo_dst_nits_prop,
+							   0);
+		}
 	}
 
 	/* Register all 4 hardware GOP planes (GOP0..GOP3) */
@@ -5491,6 +6904,12 @@ static int mso9385_gop_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&gop->crtc, &mso9385_crtc_helper_funcs);
+
+	gop->dv_metadata_prop = drm_property_create(drm, DRM_MODE_PROP_BLOB,
+						    "DOLBY_VISION_METADATA", 0);
+	if (!gop->dv_metadata_prop)
+		return -ENOMEM;
+	drm_object_attach_property(&gop->crtc.base, gop->dv_metadata_prop, 0);
 
 	/* Optional hardware VSync IRQ (GIC SPI 0x14 / mstar-gflip) */
 	gop->vsync_irq = platform_get_irq_byname_optional(pdev, "vsync");
@@ -5536,15 +6955,9 @@ static int mso9385_gop_probe(struct platform_device *pdev)
 				       &mso9385_hdmi_funcs,
 				       DRM_MODE_CONNECTOR_HDMIA,
 				       gop->has_full_hdmitx ? &gop->ddc.adap : NULL,
-				       supported_formats, 10);
+				       supported_formats, 12);
 	if (ret)
 		return ret;
-
-	if (gop->hdmitx_hdr_base) {
-		ret = drm_connector_attach_hdr_output_metadata_property(&gop->connector);
-		if (ret)
-			return ret;
-	}
 
 	ret = drm_connector_attach_color_format_property(&gop->connector,
 							 supported_formats);
@@ -5607,12 +7020,20 @@ static int mso9385_gop_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_poll;
 
+	drm_client_setup_with_fourcc(drm, DRM_FORMAT_XRGB8888);
+
 	if (gop->hpd_irq >= 0)
 		enable_irq(gop->hpd_irq);
 	else if (gop->hpd_gpio || gop->has_full_hdmitx)
-		schedule_delayed_work(&gop->hpd_work, msecs_to_jiffies(500));
+		schedule_delayed_work(&gop->hpd_work, msecs_to_jiffies(200));
 
-	drm_client_setup_with_fourcc(drm, DRM_FORMAT_XRGB8888);
+	/* Drop MBoot's active TMDS PHY when no sink is attached at boot. */
+	if (gop->has_full_hdmitx &&
+	    mso9385_hdmi_read_hpd(gop, connector_status_unknown) == 0 &&
+	    !gop->crtc.state->active) {
+		mso9385_hdmi_set_video_mute(gop, true);
+		mso9385_hdmi_set_tmds_on(gop, false);
+	}
 
 	return 0;
 
@@ -5631,6 +7052,7 @@ static void mso9385_gop_remove(struct platform_device *pdev)
 	drm_kms_helper_poll_fini(&gop->drm);
 	drm_dev_unplug(&gop->drm);
 	drm_atomic_helper_shutdown(&gop->drm);
+	mso9385_audio_halt_dsp(gop);
 	cancel_work_sync(&gop->link_bad_work);
 }
 
@@ -5688,7 +7110,7 @@ static int mso9385_gop_resume(struct device *dev)
 	if (gop->hpd_irq >= 0)
 		enable_irq(gop->hpd_irq);
 	else if (gop->hpd_gpio || gop->has_full_hdmitx)
-		schedule_delayed_work(&gop->hpd_work, msecs_to_jiffies(500));
+		schedule_delayed_work(&gop->hpd_work, msecs_to_jiffies(200));
 
 	return ret;
 }

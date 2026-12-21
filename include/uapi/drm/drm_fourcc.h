@@ -477,6 +477,7 @@ extern "C" {
 #define DRM_FORMAT_MOD_VENDOR_AMLOGIC 0x0a
 #define DRM_FORMAT_MOD_VENDOR_MTK     0x0b
 #define DRM_FORMAT_MOD_VENDOR_APPLE   0x0c
+#define DRM_FORMAT_MOD_VENDOR_MSTAR   0x0d
 
 /* add more to the end as needed */
 
@@ -1754,6 +1755,20 @@ drm_fourcc_canonicalize_nvidia_format_mod(__u64 modifier)
 	(((value) >> AMD_FMT_MOD_##field##_SHIFT) & AMD_FMT_MOD_##field##_MASK)
 #define AMD_FMT_MOD_CLEAR(field) \
 	(~((__u64)AMD_FMT_MOD_##field##_MASK << AMD_FMT_MOD_##field##_SHIFT))
+
+/*
+ * MStar / MediaTek STB MVOP / VDEC tiled modifiers
+ *
+ * MSTAR_16X32: 16x32 macroblock-tiled semi-planar YUV (NV12/NV21, NT32),
+ *              matching V4L2_PIX_FMT_NV12_16L32 produced by HVD/MVD.
+ * MSTAR_32X16: 32x16 tiled semi-planar YUV produced by EVD (HEVC/VP9).
+ *              For 8-bit formats (NV12/NV21), planes 0 and 1 hold 32x16
+ *              tiled Y and UV. For 10-bit P010, each plane packs the 8-bit
+ *              32x16 MSB tile plane at offsets[p] followed by the 2-bit
+ *              128x64 LSB tile plane at offsets[p] + ALIGN(msb_size, 256).
+ */
+#define DRM_FORMAT_MOD_MSTAR_16X32	fourcc_mod_code(MSTAR, 1)
+#define DRM_FORMAT_MOD_MSTAR_32X16	fourcc_mod_code(MSTAR, 2)
 
 #if defined(__cplusplus)
 }
