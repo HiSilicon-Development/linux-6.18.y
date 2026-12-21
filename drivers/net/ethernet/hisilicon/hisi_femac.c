@@ -176,6 +176,7 @@ struct hisi_femac_priv {
 	struct regmap *peri;
 	struct regmap *crg;
 	struct mii_bus *mii_bus;
+	struct device_node *mdio_node;
 	u32 phy_addr;
 	u32 trim;
 	spinlock_t irq_lock;
@@ -188,6 +189,9 @@ struct hisi_femac_priv {
 	struct hisi_femac_queue rxq;
 	u32 tx_fifo_used_cnt;
 	struct napi_struct napi;
+	struct work_struct init_work;
+	bool initialized;
+	bool suspended;
 };
 
 static void hisi_femac_port_init(struct hisi_femac_priv *priv);
@@ -1093,7 +1097,7 @@ power_off:
 	return ret;
 }
 
-static int hisi_femac_sf_init(struct hisi_femac_priv *priv)
+static int hisi_femac_sf_prepare(struct hisi_femac_priv *priv)
 {
 	struct device *dev = priv->dev;
 	struct device_node *mdio, *phy, *parent = NULL, *trim;
@@ -1167,17 +1171,26 @@ static int hisi_femac_sf_init(struct hisi_femac_priv *priv)
 	priv->mii_bus->write = hisi_femac_sf_mdio_write;
 	priv->mii_bus->reset = hisi_femac_sf_mdio_reset;
 	snprintf(priv->mii_bus->id, MII_BUS_ID_SIZE, "%s", dev_name(dev));
-	ret = hisi_femac_sf_power_on(priv);
-	if (ret)
-		goto put_nodes;
-	/* mdiobus reset/trim runs before of_mdiobus_register probes PHY IDs. */
-	ret = of_mdiobus_register(priv->mii_bus, mdio);
-	if (ret)
-		hisi_femac_sf_power_off(priv);
+	priv->mdio_node = of_node_get(mdio);
+	ret = 0;
 put_nodes:
 	of_node_put(parent);
 	of_node_put(phy);
 	of_node_put(mdio);
+	return ret;
+}
+
+static int hisi_femac_sf_start(struct hisi_femac_priv *priv)
+{
+	int ret;
+
+	ret = hisi_femac_sf_power_on(priv);
+	if (ret)
+		return ret;
+	/* mdiobus reset/trim runs before of_mdiobus_register probes PHY IDs. */
+	ret = of_mdiobus_register(priv->mii_bus, priv->mdio_node);
+	if (ret)
+		hisi_femac_sf_power_off(priv);
 	return ret;
 }
 
@@ -1268,71 +1281,19 @@ static void hisi_femac_port_init(struct hisi_femac_priv *priv)
 	writel(val, priv->port_base + QLEN_SET);
 }
 
-static int hisi_femac_drv_probe(struct platform_device *pdev)
+static int hisi_femac_finish_probe(struct hisi_femac_priv *priv)
 {
-	struct device *dev = &pdev->dev;
+	struct device *dev = priv->dev;
 	struct device_node *node = dev->of_node;
-	struct net_device *ndev;
-	struct hisi_femac_priv *priv;
+	struct net_device *ndev = priv->ndev;
 	struct phy_device *phy;
 	int ret;
 
-	ndev = alloc_etherdev(sizeof(*priv));
-	if (!ndev)
-		return -ENOMEM;
-
-	platform_set_drvdata(pdev, ndev);
-	SET_NETDEV_DEV(ndev, &pdev->dev);
-
-	priv = netdev_priv(ndev);
-	priv->dev = dev;
-	priv->ndev = ndev;
-	priv->soc = of_device_get_match_data(dev);
-	spin_lock_init(&priv->irq_lock);
-
-	priv->port_base = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(priv->port_base)) {
-		ret = PTR_ERR(priv->port_base);
-		goto out_free_netdev;
-	}
-
 	if (priv->soc) {
-		priv->glb_base = priv->port_base + priv->soc->glb_offset;
-		ret = hisi_femac_sf_init(priv);
+		ret = hisi_femac_sf_start(priv);
 		if (ret) {
-			dev_err_probe(dev, ret, "MAC/PHY initialization failed\n");
-			goto out_free_netdev;
-		}
-	} else {
-		priv->glb_base = devm_platform_ioremap_resource(pdev, 1);
-		if (IS_ERR(priv->glb_base)) {
-			ret = PTR_ERR(priv->glb_base);
-			goto out_free_netdev;
-		}
-		priv->clk = devm_clk_get(dev, NULL);
-		if (IS_ERR(priv->clk)) {
-			ret = PTR_ERR(priv->clk);
-			goto out_free_netdev;
-		}
-		ret = clk_prepare_enable(priv->clk);
-		if (ret)
-			goto out_free_netdev;
-		priv->mac_rst = devm_reset_control_get(dev, "mac");
-		if (IS_ERR(priv->mac_rst)) {
-			ret = PTR_ERR(priv->mac_rst);
-			goto out_disable_clk;
-		}
-		hisi_femac_core_reset(priv);
-		priv->phy_rst = devm_reset_control_get(dev, "phy");
-		if (IS_ERR(priv->phy_rst)) {
-			priv->phy_rst = NULL;
-		} else {
-			ret = of_property_read_u32_array(node,
-						PHY_RESET_DELAYS_PROPERTY,
-						priv->phy_reset_delays, DELAYS_NUM);
-			if (ret)
-				goto out_disable_clk;
-			hisi_femac_phy_reset(priv);
+			dev_err(dev, "MAC/PHY initialization failed: %d\n", ret);
+			return ret;
 		}
 	}
 
@@ -1369,14 +1330,14 @@ static int hisi_femac_drv_probe(struct platform_device *pdev)
 	if (ret)
 		goto out_disconnect_phy;
 
-	ndev->irq = platform_get_irq(pdev, 0);
+	ndev->irq = platform_get_irq(to_platform_device(dev), 0);
 	if (ndev->irq < 0) {
 		ret = ndev->irq;
 		goto out_disconnect_phy;
 	}
 
 	ret = devm_request_irq(dev, ndev->irq, hisi_femac_interrupt,
-			       IRQF_SHARED, pdev->name, ndev);
+			       IRQF_SHARED, dev_name(dev), ndev);
 	if (ret) {
 		dev_err(dev, "devm_request_irq %d failed!\n", ndev->irq);
 		goto out_disconnect_phy;
@@ -1388,7 +1349,8 @@ static int hisi_femac_drv_probe(struct platform_device *pdev)
 		goto out_free_irq;
 	}
 
-	return ret;
+	priv->initialized = true;
+	return 0;
 
 out_free_irq:
 	devm_free_irq(dev, ndev->irq, ndev);
@@ -1402,6 +1364,105 @@ out_disable_clk:
 	} else {
 		clk_disable_unprepare(priv->clk);
 	}
+	return ret;
+}
+
+static void hisi_femac_init_work(struct work_struct *work)
+{
+	struct hisi_femac_priv *priv = container_of(work,
+						    struct hisi_femac_priv,
+						    init_work);
+
+	hisi_femac_finish_probe(priv);
+}
+
+static int hisi_femac_drv_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *node = dev->of_node;
+	struct net_device *ndev;
+	struct hisi_femac_priv *priv;
+	int ret;
+
+	ndev = alloc_etherdev(sizeof(*priv));
+	if (!ndev)
+		return -ENOMEM;
+
+	platform_set_drvdata(pdev, ndev);
+	SET_NETDEV_DEV(ndev, &pdev->dev);
+
+	priv = netdev_priv(ndev);
+	priv->dev = dev;
+	priv->ndev = ndev;
+	priv->soc = of_device_get_match_data(dev);
+	spin_lock_init(&priv->irq_lock);
+	INIT_WORK(&priv->init_work, hisi_femac_init_work);
+
+	priv->port_base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(priv->port_base)) {
+		ret = PTR_ERR(priv->port_base);
+		goto out_free_netdev;
+	}
+
+	if (priv->soc) {
+		/* Resolve DT/syscon/clk/reset synchronously so -EPROBE_DEFER
+		 * retries cleanly; defer only the slow FEPHY patch upload and
+		 * MDIO registration off both initcall and async probe domains.
+		 */
+		priv->glb_base = priv->port_base + priv->soc->glb_offset;
+		ret = hisi_femac_sf_prepare(priv);
+		if (ret)
+			goto out_free_netdev;
+		ndev->irq = platform_get_irq(pdev, 0);
+		if (ndev->irq < 0) {
+			ret = ndev->irq;
+			of_node_put(priv->mdio_node);
+			goto out_free_netdev;
+		}
+		queue_work(system_unbound_wq, &priv->init_work);
+		return 0;
+	}
+
+	priv->glb_base = devm_platform_ioremap_resource(pdev, 1);
+	if (IS_ERR(priv->glb_base)) {
+		ret = PTR_ERR(priv->glb_base);
+		goto out_free_netdev;
+	}
+	priv->clk = devm_clk_get(dev, NULL);
+	if (IS_ERR(priv->clk)) {
+		ret = PTR_ERR(priv->clk);
+		goto out_free_netdev;
+	}
+	ret = clk_prepare_enable(priv->clk);
+	if (ret)
+		goto out_free_netdev;
+	priv->mac_rst = devm_reset_control_get(dev, "mac");
+	if (IS_ERR(priv->mac_rst)) {
+		ret = PTR_ERR(priv->mac_rst);
+		clk_disable_unprepare(priv->clk);
+		goto out_free_netdev;
+	}
+	hisi_femac_core_reset(priv);
+	priv->phy_rst = devm_reset_control_get(dev, "phy");
+	if (IS_ERR(priv->phy_rst)) {
+		priv->phy_rst = NULL;
+	} else {
+		ret = of_property_read_u32_array(node,
+					PHY_RESET_DELAYS_PROPERTY,
+					priv->phy_reset_delays, DELAYS_NUM);
+		if (ret) {
+			clk_disable_unprepare(priv->clk);
+			goto out_free_netdev;
+		}
+		hisi_femac_phy_reset(priv);
+	}
+
+	ret = hisi_femac_finish_probe(priv);
+	if (ret)
+		goto out_free_netdev;
+
+	return 0;
+
 out_free_netdev:
 	free_netdev(ndev);
 
@@ -1413,15 +1474,19 @@ static void hisi_femac_drv_remove(struct platform_device *pdev)
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct hisi_femac_priv *priv = netdev_priv(ndev);
 
-	unregister_netdev(ndev);
-	devm_free_irq(&pdev->dev, ndev->irq, ndev);
-	netif_napi_del(&priv->napi);
-	phy_disconnect(ndev->phydev);
-	if (priv->soc) {
-		mdiobus_unregister(priv->mii_bus);
-		hisi_femac_sf_power_off(priv);
-	} else {
-		clk_disable_unprepare(priv->clk);
+	cancel_work_sync(&priv->init_work);
+	of_node_put(priv->mdio_node);
+	if (priv->initialized) {
+		unregister_netdev(ndev);
+		devm_free_irq(&pdev->dev, ndev->irq, ndev);
+		netif_napi_del(&priv->napi);
+		phy_disconnect(ndev->phydev);
+		if (priv->soc) {
+			mdiobus_unregister(priv->mii_bus);
+			hisi_femac_sf_power_off(priv);
+		} else {
+			clk_disable_unprepare(priv->clk);
+		}
 	}
 	free_netdev(ndev);
 }
@@ -1432,6 +1497,10 @@ static int hisi_femac_drv_suspend(struct platform_device *pdev,
 {
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct hisi_femac_priv *priv = netdev_priv(ndev);
+
+	cancel_work_sync(&priv->init_work);
+	if (!priv->initialized)
+		return 0;
 
 	disable_irq(ndev->irq);
 	if (netif_running(ndev)) {
@@ -1451,6 +1520,12 @@ static int hisi_femac_drv_resume(struct platform_device *pdev)
 {
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct hisi_femac_priv *priv = netdev_priv(ndev);
+
+	if (!priv->initialized) {
+		if (priv->soc)
+			queue_work(system_unbound_wq, &priv->init_work);
+		return 0;
+	}
 
 	if (priv->soc) {
 		int ret;
