@@ -451,7 +451,8 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 		V500_TUNE(tune, 0x10ac) = 0;
 	}
 	writel(config->image_dma, regs + 4 * (0x46));
-	writel(0xcf, regs);
+	writel(HISTB_V500_FRAME_IRQS |
+	       (config->control.low_delay ? HISTB_V500_SLICE_DONE : 0), regs);
 	writel(V500_TUNE(tune, 0xdb4), regs + 4 * (4));
 	writel(V500_TUNE(tune, 0xd8c) << 0x1f | v500_tuning_bits(tune, 0xd90, 1, 0x1e) |
 		(((V500_TUNE(tune, 0xdbc) - 1U) & 0x1ff)) << 0x10 |
@@ -487,7 +488,8 @@ void histb_v500_configure(void __iomem *regs, struct histb_v500_config *config,
 		(u32)(packed_value != 2) << 2 | (u32)(config->control.ddr_mode != 0) << 4 | 2 |
 		(V500_TUNE(tune, 0xda8) & 1), regs + 4 * (7));
 	image[0] = v500_tuning_bits(tune, 0xf1c, 0x1ff, 0x10) | (V500_TUNE(tune, 0xf20) & 0x1ff);
-	image[2] = (config->control.split_enable & 1) << 0x11 | 0x10000 |
+	/* The V500 list-buffer HAL selects row splitting unconditionally. */
+	image[2] = (config->control.split_enable & 1) << 0x11 | BIT(16) |
 		(config->control.split_size & 0xffff);
 	image[3] = (config->rc.qp & 0x3f) << 10 | v500_tuning_bits(tune, 0xdc4, 0x1f, 5)
 		| (V500_TUNE(tune, 0xdc8) & 0x1f) | v500_tuning_bits(tune, 0x99c, 1, 0x12) |

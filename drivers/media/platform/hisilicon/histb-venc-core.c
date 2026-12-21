@@ -147,6 +147,8 @@ struct histb_venc_backend {
 #define HISTB_VENC_INT_TIMEOUT		BIT(27)
 #define HISTB_VENC_INT_CFG_ERROR	BIT(30)
 #define HISTB_VENC_INT_ALL(v)		((v)->backend->int_all)
+#define HISTB_VENC_INT_ACK(v)		(HISTB_VENC_INT_ALL(v) | \
+					 ((v)->backend->v500_layout ? HISTB_V500_SLICE_DONE : 0))
 #define HISTB_VENC_INT_ERRORS(v)		(HISTB_VENC_INT_ALL(v) & ~HISTB_VENC_INT_DONE)
 
 #define HISTB_VENC_MODE_ENABLE		BIT(1)
@@ -247,14 +249,29 @@ struct histb_venc_qp {
 
 struct histb_venc_dev;
 
+enum histb_venc_sar_ctrl {
+	HISTB_VENC_SAR_ENABLE,
+	HISTB_VENC_SAR_IDC,
+	HISTB_VENC_SAR_WIDTH,
+	HISTB_VENC_SAR_HEIGHT,
+	HISTB_VENC_SAR_COUNT,
+};
+
 struct histb_venc_ctx {
 	struct v4l2_fh fh;
 	struct v4l2_ctrl_handler ctrl_handler;
+	struct v4l2_ctrl *sar_ctrls[HISTB_VENC_SAR_COUNT];
 	struct histb_venc_dev *venc;
 	struct histb_venc_q_data src;
 	struct histb_venc_q_data dst;
 	struct v4l2_rect crop;
 	struct histb_v500_memory v500_memory;
+	struct {
+		u32 slot_size;
+		u32 slots;
+		u32 used;
+		u32 payload[HISTB_V500_SPLIT_SLOTS];
+	} v500_stream;
 	u32 v500_poc;
 	void *recon_cpu;
 	dma_addr_t recon_dma;
@@ -266,6 +283,8 @@ struct histb_venc_ctx {
 	u32 gop_size;
 	u32 bitrate;
 	u32 profile;
+	u32 h264_level;
+	u32 hevc_level;
 	struct v4l2_fract timeperframe;
 	u32 sar_idc;
 	u16 sar_width;
@@ -385,9 +404,15 @@ static inline bool histb_venc_is_packed_yuv(u32 format)
 	       format == V4L2_PIX_FMT_YVYU;
 }
 
+static inline bool histb_venc_is_planar_420(u32 format)
+{
+	return format == V4L2_PIX_FMT_YUV420 || format == V4L2_PIX_FMT_YVU420;
+}
+
 static inline bool histb_venc_is_single_semiplanar(u32 format)
 {
-	return format == V4L2_PIX_FMT_NV12 || format == V4L2_PIX_FMT_NV21;
+	return format == V4L2_PIX_FMT_NV12 || format == V4L2_PIX_FMT_NV21 ||
+	       histb_venc_is_planar_420(format);
 }
 
 static unsigned int histb_venc_raw_luma_size(const struct histb_venc_q_data *q_data)
@@ -536,6 +561,26 @@ static int histb_venc_finish_nal(struct histb_venc_bit_writer *writer)
 	return length;
 }
 
+static u8 histb_venc_h264_level_to_idc(u32 level)
+{
+	switch (level) {
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_0: return 10;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_1: return 11;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_2: return 12;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_1_3: return 13;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_2_0: return 20;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_2_1: return 21;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_2_2: return 22;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_3_0: return 30;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_3_1: return 31;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_3_2: return 32;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_4_0: return 40;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_4_1: return 41;
+	case V4L2_MPEG_VIDEO_H264_LEVEL_4_2: return 42;
+	default: return 41;
+	}
+}
+
 static u8 histb_venc_level_idc(const struct histb_venc_ctx *ctx)
 {
 	unsigned int macroblocks = DIV_ROUND_UP(ctx->crop.width, 16) *
@@ -543,29 +588,32 @@ static u8 histb_venc_level_idc(const struct histb_venc_ctx *ctx)
 	u64 macroblocks_per_second = DIV_ROUND_UP_ULL((u64)macroblocks *
 						     ctx->timeperframe.denominator,
 						     ctx->timeperframe.numerator);
+	u8 req;
 
 	if (macroblocks <= 99 && macroblocks_per_second <= 1485)
-		return 10;
-	if (macroblocks <= 396 && macroblocks_per_second <= 3000)
-		return 11;
-	if (macroblocks <= 396 && macroblocks_per_second <= 6000)
-		return 12;
-	if (macroblocks <= 396 && macroblocks_per_second <= 11880)
-		return 13;
-	if (macroblocks <= 792 && macroblocks_per_second <= 19800)
-		return 21;
-	if (macroblocks <= 1620 && macroblocks_per_second <= 20250)
-		return 22;
-	if (macroblocks <= 1620 && macroblocks_per_second <= 40500)
-		return 30;
-	if (macroblocks <= 3600 && macroblocks_per_second <= 108000)
-		return 31;
-	if (macroblocks <= 5120 && macroblocks_per_second <= 216000)
-		return 32;
-	if (macroblocks <= 8192 && macroblocks_per_second <= 245760)
-		return 41;
+		req = 10;
+	else if (macroblocks <= 396 && macroblocks_per_second <= 3000)
+		req = 11;
+	else if (macroblocks <= 396 && macroblocks_per_second <= 6000)
+		req = 12;
+	else if (macroblocks <= 396 && macroblocks_per_second <= 11880)
+		req = 13;
+	else if (macroblocks <= 792 && macroblocks_per_second <= 19800)
+		req = 21;
+	else if (macroblocks <= 1620 && macroblocks_per_second <= 20250)
+		req = 22;
+	else if (macroblocks <= 1620 && macroblocks_per_second <= 40500)
+		req = 30;
+	else if (macroblocks <= 3600 && macroblocks_per_second <= 108000)
+		req = 31;
+	else if (macroblocks <= 5120 && macroblocks_per_second <= 216000)
+		req = 32;
+	else if (macroblocks <= 8192 && macroblocks_per_second <= 245760)
+		req = 41;
+	else
+		req = 42;
 
-	return 42;
+	return max(req, histb_venc_h264_level_to_idc(ctx->h264_level));
 }
 
 static u8 histb_venc_h264_profile_idc(const struct histb_venc_ctx *ctx)
@@ -586,6 +634,12 @@ static bool histb_venc_h264_cabac(const struct histb_venc_ctx *ctx)
 	return ctx->profile != V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE;
 }
 
+static u8 histb_venc_sar_idc(const struct histb_venc_ctx *ctx)
+{
+	return ctx->sar_idc == V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_EXTENDED ?
+	       255 : ctx->sar_idc;
+}
+
 static int histb_venc_build_sps(struct histb_venc_ctx *ctx, u8 *data,
 				unsigned int size)
 {
@@ -600,7 +654,9 @@ static int histb_venc_build_sps(struct histb_venc_ctx *ctx, u8 *data,
 	bool full_range = pix->quantization == V4L2_QUANTIZATION_FULL_RANGE;
 	/* An explicit matrix distinguishes negotiated colour from the default. */
 	bool colour_description = pix->ycbcr_enc != V4L2_YCBCR_ENC_DEFAULT;
-	bool hlg = pix->colorspace == V4L2_COLORSPACE_BT2020;
+	bool bt2020 = pix->colorspace == V4L2_COLORSPACE_BT2020;
+	bool pq = bt2020 && pix->xfer_func == V4L2_XFER_FUNC_SMPTE2084;
+	bool hlg = bt2020 && !pq;
 
 	memset(data, 0, size);
 	histb_venc_put_bits(&writer, 1, 32);
@@ -640,10 +696,10 @@ static int histb_venc_build_sps(struct histb_venc_ctx *ctx, u8 *data,
 	histb_venc_put_bits(&writer, 1, 1); /* vui_parameters_present_flag */
 	histb_venc_put_bits(&writer, ctx->sar_enabled, 1);
 	if (ctx->sar_enabled) {
-		histb_venc_put_bits(&writer,
-			ctx->sar_idc == V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_EXTENDED ?
-			255 : ctx->sar_idc, 8);
-		if (ctx->sar_idc == V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_EXTENDED) {
+		u8 sar_idc = histb_venc_sar_idc(ctx);
+
+		histb_venc_put_bits(&writer, sar_idc, 8);
+		if (sar_idc == 255) {
 			histb_venc_put_bits(&writer, ctx->sar_width, 16);
 			histb_venc_put_bits(&writer, ctx->sar_height, 16);
 		}
@@ -656,9 +712,9 @@ static int histb_venc_build_sps(struct histb_venc_ctx *ctx, u8 *data,
 		histb_venc_put_bits(&writer, colour_description, 1);
 		if (colour_description) {
 			/* H.264 VUI code points, not V4L2 enum values. */
-			histb_venc_put_bits(&writer, hlg ? 9 : 1, 8);  /* primaries */
-			histb_venc_put_bits(&writer, hlg ? 18 : 1, 8); /* transfer */
-			histb_venc_put_bits(&writer, hlg ? 9 : 1, 8);  /* matrix */
+			histb_venc_put_bits(&writer, bt2020 ? 9 : 1, 8);  /* primaries */
+			histb_venc_put_bits(&writer, pq ? 16 : (hlg ? 18 : 1), 8); /* transfer */
+			histb_venc_put_bits(&writer, bt2020 ? 9 : 1, 8);  /* matrix */
 		}
 	}
 	histb_venc_put_bits(&writer, 0, 1); /* chroma_loc_info_present */
@@ -850,9 +906,9 @@ static int histb_venc_setup_cv200(struct histb_venc_dev *venc)
 
 static int histb_venc_setup_v500(struct histb_venc_dev *venc)
 {
-	(void)venc;
+	/* GK6323/MV310 V500 stock core clock is 240 MHz. */
+	clk_set_rate(venc->clocks[0].clk, 240000000UL);
 	return 0;
-
 }
 
 static int histb_venc_reset_engine(struct histb_venc_dev *venc)
@@ -861,7 +917,7 @@ static int histb_venc_reset_engine(struct histb_venc_dev *venc)
 
 	lockdep_assert_held(&venc->launch_lock);
 	writel(0, venc->regs + HISTB_VENC_INTMASK(venc));
-	writel(HISTB_VENC_INT_ALL(venc), venc->regs + HISTB_VENC_INTCLR(venc));
+	writel(HISTB_VENC_INT_ACK(venc), venc->regs + HISTB_VENC_INTCLR(venc));
 	ret = reset_control_assert(venc->reset);
 	if (ret)
 		goto fault;
@@ -880,7 +936,7 @@ static int histb_venc_reset_engine(struct histb_venc_dev *venc)
 		goto fault;
 	udelay(10);
 	writel(0, venc->regs + HISTB_VENC_INTMASK(venc));
-	writel(HISTB_VENC_INT_ALL(venc), venc->regs + HISTB_VENC_INTCLR(venc));
+	writel(HISTB_VENC_INT_ACK(venc), venc->regs + HISTB_VENC_INTCLR(venc));
 	WRITE_ONCE(venc->engine_faulted, false);
 
 	return 0;
@@ -1016,21 +1072,49 @@ static int histb_venc_collect_stream_cpu(struct histb_venc_ctx *ctx,
 	if (venc->backend->v500_layout) {
 		u8 headers[HISTB_VENC_V500_HEVC_PS_MAX_BYTES];
 		size_t header_bytes = 0;
-		u32 length = readl(venc->regs + 0x3844);
-		u32 tail = readl(venc->regs + 0x3848);
+		unsigned int i;
 
-		payload = (length & GENMASK(28, 0));
-		invalid = tail & 0x7f;
-		if (!(tail & BIT(31)) || invalid > payload ||
-		    payload > size - HISTB_VENC_STREAM_META_SIZE)
-			return -EIO;
-		payload -= invalid;
-		if (!payload)
-			return -EIO;
+		/* The prefix fits before slot zero, and compaction only moves left. */
+		static_assert(sizeof(headers) <= HISTB_VENC_STREAM_META_SIZE);
+
 		if (intra) {
 			if (ctx->dst.pix.pixelformat == V4L2_PIX_FMT_HEVC) {
-				if (histb_venc_v500_hevc_parameter_sets(ctx->crop.width,
-					ctx->crop.height, headers, sizeof(headers), &header_bytes))
+				static const u8 hevc_level_idcs[] = {
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_1]   = 30,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_2]   = 60,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1] = 63,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_3]   = 90,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_3_1] = 93,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_4]   = 120,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1] = 123,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_5]   = 150,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1] = 153,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2] = 156,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_6]   = 180,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_6_1] = 183,
+					[V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2] = 186,
+				};
+				u8 level_idc = ctx->hevc_level < ARRAY_SIZE(hevc_level_idcs) ?
+					       hevc_level_idcs[ctx->hevc_level] : 153;
+				struct histb_venc_v500_color color = {
+					.colour_description =
+						ctx->src.pix.ycbcr_enc != V4L2_YCBCR_ENC_DEFAULT,
+					.hlg = ctx->src.pix.colorspace == V4L2_COLORSPACE_BT2020 &&
+					       ctx->src.pix.xfer_func == V4L2_XFER_FUNC_ARIB_STD_B67,
+					.pq = ctx->src.pix.colorspace == V4L2_COLORSPACE_BT2020 &&
+					      ctx->src.pix.xfer_func == V4L2_XFER_FUNC_SMPTE2084,
+					.full_range = ctx->src.pix.quantization ==
+						V4L2_QUANTIZATION_FULL_RANGE,
+					.level_idc = level_idc,
+					.sar_enabled = ctx->sar_enabled,
+					.sar_idc = histb_venc_sar_idc(ctx),
+					.sar_width = ctx->sar_width,
+					.sar_height = ctx->sar_height,
+				};
+
+				if (histb_venc_v500_hevc_parameter_sets_color(
+					ctx->crop.width, ctx->crop.height, &color,
+					headers, sizeof(headers), &header_bytes))
 					return -EINVAL;
 			} else {
 				sps_len = histb_venc_build_sps(ctx, headers, sizeof(headers));
@@ -1043,11 +1127,16 @@ static int histb_venc_collect_stream_cpu(struct histb_venc_ctx *ctx,
 				header_bytes = sps_len + pps_len;
 			}
 		}
-		if (payload + header_bytes > size)
-			return -ENOSPC;
-		memmove(cpu + header_bytes, cpu + HISTB_VENC_STREAM_META_SIZE, payload);
+		src_ptr = cpu + HISTB_VENC_STREAM_META_SIZE;
+		total = header_bytes;
+		for (i = 0; i < ctx->v500_stream.used; i++) {
+			payload = ctx->v500_stream.payload[i];
+			memmove(cpu + total, src_ptr, payload);
+			total += payload;
+			src_ptr += ctx->v500_stream.slot_size;
+		}
 		memcpy(cpu, headers, header_bytes);
-		vb2_set_plane_payload(&dst->vb2_buf, 0, offset + header_bytes + payload);
+		vb2_set_plane_payload(&dst->vb2_buf, 0, offset + total);
 		return 0;
 	}
 	if (intra) {
@@ -1192,6 +1281,35 @@ static int histb_venc_complete_cv200(struct histb_venc_ctx *ctx,
 	return 0;
 }
 
+/* List-buffer readback is common to H.264 and HEVC. Snapshot it before ACK. */
+static int histb_venc_v500_read_stream(struct histb_venc_ctx *ctx)
+{
+	void __iomem *regs = ctx->venc->regs;
+	unsigned int i;
+	u32 total = 0;
+
+	for (i = 0; i < ctx->v500_stream.slots; i++) {
+		u32 length = readl(regs + HISTB_V500_STREAM_LENGTH(i)) &
+			     HISTB_V500_STREAM_LENGTH_MASK;
+		u32 tail = readl(regs + HISTB_V500_STREAM_TAIL(i));
+		u32 padding = tail & HISTB_V500_STREAM_PADDING_MASK;
+		u32 payload;
+
+		if (length > ctx->v500_stream.slot_size || padding > length)
+			return -EIO;
+		payload = length - padding;
+		ctx->v500_stream.payload[i] = payload;
+		total += payload;
+		if (tail & HISTB_V500_STREAM_FRAME_END) {
+			ctx->v500_stream.used = i + 1;
+			return total ? 0 : -EIO;
+		}
+		if (!payload)
+			return -EIO;
+	}
+	return -EIO;
+}
+
 static int histb_venc_complete_v500(struct histb_venc_ctx *ctx,
 					struct histb_venc_rc_feedback *feedback)
 {
@@ -1200,7 +1318,11 @@ static int histb_venc_complete_v500(struct histb_venc_ctx *ctx,
 	bool hevc = ctx->dst.pix.pixelformat == V4L2_PIX_FMT_HEVC;
 	u32 intra, blocks = DIV_ROUND_UP(ctx->crop.width, 16) *
 				DIV_ROUND_UP(ctx->crop.height, 16);
+	int ret;
 
+	ret = histb_venc_v500_read_stream(ctx);
+	if (ret)
+		return ret;
 	raw.picture_bits = readl(venc->regs + (hevc ? 0x37c0 : 0x3840)) << 3;
 	raw.mhb_bits = readl(venc->regs + 0x37c8);
 	raw.texture_bits = readl(venc->regs + 0x37cc);
@@ -1213,7 +1335,8 @@ static int histb_venc_complete_v500(struct histb_venc_ctx *ctx,
 		intra = (readl(venc->regs + 0x3ac8) & 0x7ffff) +
 			(readl(venc->regs + 0x3acc) & 0x7ffff) +
 			(readl(venc->regs + 0x3ae8) & 0x7ffff);
-	raw.intra_units = intra / 4;
+	/* Heavy H.264 intra4x4 scene-cuts can exceed 4 sub-blocks per MB; clamp to blocks. */
+	raw.intra_units = min(intra / 4, blocks);
 	return histb_venc_rc_feedback_from_v500(feedback, &raw, blocks, blocks,
 						ctx->rc_decision.start_qp);
 }
@@ -1268,7 +1391,7 @@ static irqreturn_t histb_venc_irq_thread(int irq, void *data)
 	struct histb_venc_rc_feedback feedback;
 	unsigned long flags;
 	bool aborted, failed;
-	u32 status;
+	u32 pending, status;
 	int ret;
 
 	mutex_lock(&venc->launch_lock);
@@ -1276,7 +1399,8 @@ static irqreturn_t histb_venc_irq_thread(int irq, void *data)
 		mutex_unlock(&venc->launch_lock);
 		return IRQ_HANDLED;
 	}
-	status = readl(venc->regs + HISTB_VENC_INTSTAT(venc)) & HISTB_VENC_INT_ALL(venc);
+	pending = readl(venc->regs + HISTB_VENC_INTSTAT(venc));
+	status = pending & HISTB_VENC_INT_ALL(venc);
 	if (!status) {
 		mutex_unlock(&venc->launch_lock);
 		return IRQ_NONE;
@@ -1290,7 +1414,7 @@ static irqreturn_t histb_venc_irq_thread(int irq, void *data)
 	}
 	spin_unlock_irqrestore(&venc->irqlock, flags);
 	if (!ctx) {
-		writel(status, venc->regs + HISTB_VENC_INTCLR(venc));
+		writel(pending & HISTB_VENC_INT_ACK(venc), venc->regs + HISTB_VENC_INTCLR(venc));
 		writel(0, venc->regs + HISTB_VENC_INTMASK(venc));
 		mutex_unlock(&venc->launch_lock);
 		return IRQ_HANDLED;
@@ -1301,10 +1425,15 @@ static irqreturn_t histb_venc_irq_thread(int irq, void *data)
 	ctx->job_aborting = false;
 	failed = (status & HISTB_VENC_INT_ERRORS(venc)) ||
 		 !(status & HISTB_VENC_INT_DONE);
-	if (!failed && !aborted) {
+	if (failed) {
+		dev_err(venc->dev, "encoder IRQ error, status %#x\n", status);
+	} else if (!aborted) {
 		ret = venc->backend->complete(ctx, &feedback);
-		if (ret)
+		if (ret) {
+			dev_err(venc->dev, "encoder readback failed: %d (IRQ status %#x)\n",
+				ret, status);
 			failed = true;
+		}
 		if (ctx->frame_rc && !failed) {
 			ret = histb_venc_rc_commit(&ctx->rc,
 						   ctx->rc_decision.token,
@@ -1321,14 +1450,13 @@ static irqreturn_t histb_venc_irq_thread(int irq, void *data)
 		}
 	}
 
-	writel(status, venc->regs + HISTB_VENC_INTCLR(venc));
+	writel(pending & HISTB_VENC_INT_ACK(venc), venc->regs + HISTB_VENC_INTCLR(venc));
 	writel(0, venc->regs + HISTB_VENC_INTMASK(venc));
 
 	if (failed) {
-		dev_err(venc->dev, "H.264 encode failed, status %#x\n", status);
-		histb_venc_cancel_rc(ctx,
-				     status & (HISTB_VENC_INT_BUF_FULL |
-				  HISTB_VENC_INT_BITS_OVERFLOW));
+		histb_venc_cancel_rc(ctx, status & (venc->backend->v500_layout ?
+			(HISTB_V500_BUF_FULL | HISTB_V500_BITS_OVERFLOW) :
+			(HISTB_VENC_INT_BUF_FULL | HISTB_VENC_INT_BITS_OVERFLOW)));
 		ret = histb_venc_reset_engine(venc);
 		if (ret)
 			dev_err(venc->dev,
@@ -1399,6 +1527,23 @@ static void histb_venc_program_smmu(struct histb_venc_dev *venc, bool enable)
 }
 
 
+static int histb_venc_v500_slice_rows(const struct histb_venc_ctx *ctx)
+{
+	bool hevc = ctx->dst.pix.pixelformat == V4L2_PIX_FMT_HEVC;
+	u32 rows = DIV_ROUND_UP(ctx->crop.height, hevc ? 32 : 16);
+	u32 mbs_per_row = DIV_ROUND_UP(ctx->crop.width, 16) * (hevc ? 2 : 1);
+	u32 slice_rows;
+
+	if (ctx->slice_mode == V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_SINGLE)
+		return 0;
+
+	/* V4L2 counts 16x16 macroblocks; V500 takes whole MB/CTU rows. */
+	slice_rows = ctx->slice_max_mb / mbs_per_row;
+	if (slice_rows < DIV_ROUND_UP(rows, HISTB_V500_SPLIT_SLOTS))
+		return -ERANGE;
+	return slice_rows < rows ? slice_rows : 0;
+}
+
 static int histb_venc_program_v500(struct histb_venc_ctx *ctx,
 				 dma_addr_t source_y, dma_addr_t source_c,
 				 dma_addr_t destination, unsigned int size)
@@ -1415,8 +1560,18 @@ static int histb_venc_program_v500(struct histb_venc_ctx *ctx,
 	u32 *image = memory->cpu + memory->image_offset;
 	u32 *pointers = memory->cpu + memory->pointers_offset;
 	bool hevc = ctx->dst.pix.pixelformat == V4L2_PIX_FMT_HEVC;
-	unsigned int i;
-	int ret;
+	unsigned int i, slots, slot_size;
+	int ret, slice_rows;
+
+	slice_rows = histb_venc_v500_slice_rows(ctx);
+	if (slice_rows < 0)
+		return slice_rows;
+	slots = slice_rows ? HISTB_V500_SPLIT_SLOTS : 1;
+	slot_size = round_down(min_t(u32, (size - HISTB_VENC_STREAM_META_SIZE) / slots,
+				     HISTB_V500_STREAM_LENGTH_MASK),
+			       HISTB_VENC_STREAM_ALIGN);
+	if (!slot_size)
+		return -ENOSPC;
 
 	if (hevc)
 		ret = histb_venc_v500_hevc_slice(&picture, &slice);
@@ -1436,12 +1591,42 @@ static int histb_venc_program_v500(struct histb_venc_ctx *ctx,
 	config.control.height = ctx->crop.height;
 	config.control.timeout = 2;
 	config.control.ddr_mode = 1;
+	if (slice_rows) {
+		config.control.split_enable = 1;
+		config.control.split_size = slice_rows - 1;
+	}
 	config.buffer.source_y = lower_32_bits(source_y);
 	config.buffer.source_c = lower_32_bits(source_c);
 	config.buffer.source_stride_y = ctx->src.pix.bytesperline;
 	config.buffer.source_stride_c = ctx->src.pix.bytesperline;
-	config.buffer.package = (ctx->src.pix.pixelformat == V4L2_PIX_FMT_NV21M ||
-				 ctx->src.pix.pixelformat == V4L2_PIX_FMT_NV21) ? 0 : 1;
+	if (ctx->src.pix.pixelformat == V4L2_PIX_FMT_YUYV) {
+		config.buffer.store = 1;
+		config.buffer.package = 0xd8;
+	} else if (ctx->src.pix.pixelformat == V4L2_PIX_FMT_UYVY) {
+		config.buffer.store = 1;
+		config.buffer.package = 0x8d;
+	} else if (ctx->src.pix.pixelformat == V4L2_PIX_FMT_YVYU) {
+		config.buffer.store = 1;
+		config.buffer.package = 0x78;
+	} else if (histb_venc_is_planar_420(ctx->src.pix.pixelformat)) {
+		u32 uv_plane = (ctx->src.pix.bytesperline / 2) *
+			       DIV_ROUND_UP(ctx->src.pix.height, 2);
+
+		config.buffer.store = 2;
+		config.buffer.package = 0;
+		config.buffer.source_stride_c = ctx->src.pix.bytesperline / 2;
+		if (ctx->src.pix.pixelformat == V4L2_PIX_FMT_YVU420) {
+			config.buffer.source_v = lower_32_bits(source_c);
+			config.buffer.source_c = lower_32_bits(source_c + uv_plane);
+		} else {
+			config.buffer.source_c = lower_32_bits(source_c);
+			config.buffer.source_v = lower_32_bits(source_c + uv_plane);
+		}
+	} else {
+		config.buffer.store = 0;
+		config.buffer.package = (ctx->src.pix.pixelformat == V4L2_PIX_FMT_NV21M ||
+					 ctx->src.pix.pixelformat == V4L2_PIX_FMT_NV21) ? 0 : 1;
+	}
 	for (i = 0; i < 2; i++) {
 		config.buffer.recon_y[i] = base + i * memory->luma_size * 3 / 2;
 		config.buffer.recon_c[i] = config.buffer.recon_y[i] + memory->luma_size;
@@ -1458,9 +1643,14 @@ static int histb_venc_program_v500(struct histb_venc_ctx *ctx,
 	config.buffer.poc[1] = picture.poc ? picture.poc - 1 : 0;
 	config.buffer.poc[3] = config.buffer.poc[1];
 	config.buffer.poc[4] = picture.poc > 1 ? picture.poc - 2 : 0;
-	/* V500 list-buffer mode emits raw Annex B, not CV200 descriptors. */
-	config.buffer.stream[0] = lower_32_bits(destination) + HISTB_VENC_STREAM_META_SIZE;
-	config.buffer.stream_size[0] = round_down(size - HISTB_VENC_STREAM_META_SIZE, 64);
+	/* Reserve the CPU prefix, then give the encoder disjoint DMA slots. */
+	for (i = 0; i < slots; i++) {
+		config.buffer.stream[i] = lower_32_bits(destination) +
+			HISTB_VENC_STREAM_META_SIZE + i * slot_size;
+		config.buffer.stream_size[i] = slot_size;
+	}
+	ctx->v500_stream.slots = slots;
+	ctx->v500_stream.slot_size = slot_size;
 	config.buffer.stream_rp = base + memory->pointers_offset;
 	config.buffer.stream_wp = config.buffer.stream_rp + 16;
 	config.rc.intra = ctx->curr_intra;
@@ -1905,7 +2095,7 @@ static void histb_venc_device_run(void *priv)
 	spin_unlock_irqrestore(&venc->irqlock, flags);
 
 	writel(0, venc->regs + HISTB_VENC_INTMASK(venc));
-	writel(HISTB_VENC_INT_ALL(venc), venc->regs + HISTB_VENC_INTCLR(venc));
+	writel(HISTB_VENC_INT_ACK(venc), venc->regs + HISTB_VENC_INTCLR(venc));
 	ret = venc->backend->program_frame(ctx, src_y_dma, src_c_dma, dst_dma,
 					     dst_size, src->vb2_buf.timestamp);
 	if (ret) {
@@ -1934,7 +2124,8 @@ static const struct v4l2_m2m_ops histb_venc_m2m_ops = {
 };
 
 static void histb_venc_return_buffers(struct histb_venc_ctx *ctx,
-				      enum v4l2_buf_type type)
+				      enum v4l2_buf_type type,
+				      enum vb2_buffer_state state)
 {
 	struct vb2_v4l2_buffer *buf;
 
@@ -1945,7 +2136,7 @@ static void histb_venc_return_buffers(struct histb_venc_ctx *ctx,
 			buf = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
 		if (!buf)
 			break;
-		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
+		v4l2_m2m_buf_done(buf, state);
 	}
 }
 
@@ -2010,6 +2201,10 @@ static int histb_venc_queue_setup(struct vb2_queue *vq,
 		bool is_packed = histb_venc_is_packed_yuv(q_data->pix.pixelformat);
 		bool is_single = histb_venc_is_single_semiplanar(q_data->pix.pixelformat);
 		unsigned int req_planes = is_packed || is_single ? 1 : 2;
+
+		/* Bound raw OUTPUT pool CMA footprint when userspace requests 16+ buffers. */
+		if (*nbuffers > 6U)
+			*nbuffers = 6U;
 
 		if (*nplanes) {
 			if (*nplanes != req_planes ||
@@ -2130,6 +2325,11 @@ static int histb_venc_start_streaming(struct vb2_queue *vq,
 		histb_venc_get_q_data(ctx, vq->type);
 	int ret;
 
+	if (ctx->venc->backend->v500_layout) {
+		ret = histb_venc_v500_slice_rows(ctx);
+		if (ret < 0)
+			goto return_buffers;
+	}
 	if (ctx->roi_ctrl) {
 		ret = histb_venc_validate_roi(ctx, (const void *)ctx->roi_ctrl->p_cur.p_u32);
 		if (ret)
@@ -2156,7 +2356,7 @@ static int histb_venc_start_streaming(struct vb2_queue *vq,
 	return 0;
 
 return_buffers:
-	histb_venc_return_buffers(ctx, vq->type);
+	histb_venc_return_buffers(ctx, vq->type, VB2_BUF_STATE_QUEUED);
 	return ret;
 }
 
@@ -2166,7 +2366,7 @@ static void histb_venc_stop_streaming(struct vb2_queue *vq)
 
 	histb_venc_abort(ctx);
 	v4l2_m2m_update_stop_streaming_state(ctx->fh.m2m_ctx, vq);
-	histb_venc_return_buffers(ctx, vq->type);
+	histb_venc_return_buffers(ctx, vq->type, VB2_BUF_STATE_ERROR);
 	pm_runtime_mark_last_busy(ctx->venc->dev);
 	pm_runtime_put_autosuspend(ctx->venc->dev);
 }
@@ -2297,6 +2497,10 @@ static int histb_venc_enum_fmt(struct file *file, void *priv,
 			f->pixelformat = V4L2_PIX_FMT_NV12;
 		else if (ctx->venc->backend->packed_yuv && f->index == 6)
 			f->pixelformat = V4L2_PIX_FMT_NV21;
+		else if (ctx->venc->backend->v500_layout && f->index == 7)
+			f->pixelformat = V4L2_PIX_FMT_YUV420;
+		else if (ctx->venc->backend->v500_layout && f->index == 8)
+			f->pixelformat = V4L2_PIX_FMT_YVU420;
 		else
 			return -EINVAL;
 	} else {
@@ -2314,11 +2518,15 @@ static int histb_venc_enum_framesizes(struct file *file, void *priv,
 
 	if (!ctx->venc->backend->packed_yuv && histb_venc_is_packed_yuv(fsize->pixel_format))
 		return -EINVAL;
+	if (!ctx->venc->backend->v500_layout &&
+	    histb_venc_is_planar_420(fsize->pixel_format))
+		return -EINVAL;
 	if (fsize->index ||
 	    (fsize->pixel_format != V4L2_PIX_FMT_NV12M &&
 	     fsize->pixel_format != V4L2_PIX_FMT_NV21M &&
 	     fsize->pixel_format != V4L2_PIX_FMT_NV12 &&
 	     fsize->pixel_format != V4L2_PIX_FMT_NV21 &&
+	     !histb_venc_is_planar_420(fsize->pixel_format) &&
 	     !histb_venc_is_packed_yuv(fsize->pixel_format) &&
 	     fsize->pixel_format != V4L2_PIX_FMT_H264 &&
 	     !(ctx->venc->backend->hevc && fsize->pixel_format == V4L2_PIX_FMT_HEVC)))
@@ -2342,22 +2550,22 @@ static void histb_venc_try_color(struct histb_venc_ctx *ctx,
 	u8 matrix = pix->ycbcr_enc;
 	u8 transfer = pix->xfer_func;
 
-	/* CV200 encodes NV12/NV21 samples without colour conversion. Only
-	 * accept colour descriptions that its H.264 SPS writer can signal. */
-	if (!ctx->venc->backend->v500_layout) {
-		if (matrix == V4L2_YCBCR_ENC_DEFAULT)
-			matrix = V4L2_MAP_YCBCR_ENC_DEFAULT(colorspace);
-		if (transfer == V4L2_XFER_FUNC_DEFAULT)
-			transfer = V4L2_MAP_XFER_FUNC_DEFAULT(colorspace);
+	/* Encodes NV12/NV21 samples without colour conversion. Only accept
+	 * colour descriptions that our H.264 / V500 HEVC SPS writers signal. */
+	if (matrix == V4L2_YCBCR_ENC_DEFAULT)
+		matrix = V4L2_MAP_YCBCR_ENC_DEFAULT(colorspace);
+	if (transfer == V4L2_XFER_FUNC_DEFAULT)
+		transfer = V4L2_MAP_XFER_FUNC_DEFAULT(colorspace);
 
-		if ((colorspace == V4L2_COLORSPACE_REC709 &&
-		     matrix == V4L2_YCBCR_ENC_709 && transfer == V4L2_XFER_FUNC_709) ||
-		    (colorspace == V4L2_COLORSPACE_BT2020 &&
-		     matrix == V4L2_YCBCR_ENC_BT2020 && transfer == V4L2_XFER_FUNC_ARIB_STD_B67)) {
-			pix->ycbcr_enc = matrix;
-			pix->xfer_func = transfer;
-			return;
-		}
+	if ((colorspace == V4L2_COLORSPACE_REC709 &&
+	     matrix == V4L2_YCBCR_ENC_709 && transfer == V4L2_XFER_FUNC_709) ||
+	    (colorspace == V4L2_COLORSPACE_BT2020 &&
+	     matrix == V4L2_YCBCR_ENC_BT2020 &&
+	     (transfer == V4L2_XFER_FUNC_ARIB_STD_B67 ||
+	      transfer == V4L2_XFER_FUNC_SMPTE2084))) {
+		pix->ycbcr_enc = matrix;
+		pix->xfer_func = transfer;
+		return;
 	}
 
 	pix->colorspace = V4L2_COLORSPACE_REC709;
@@ -2389,18 +2597,22 @@ static void histb_venc_try_raw_format(struct histb_venc_ctx *ctx,
 		pix_mp->plane_fmt[0].bytesperline = bytesperline;
 		pix_mp->plane_fmt[0].sizeimage = bytesperline * height;
 	} else {
-		bool single = histb_venc_is_single_semiplanar(pix_mp->pixelformat);
-
-		bytesperline = clamp_t(u32, pix_mp->plane_fmt[0].bytesperline,
-				       width, HISTB_VENC_MAX_STRIDE);
-		bytesperline = ALIGN(bytesperline, 16);
+		bool single;
+		u32 stride_align;
 
 		pix_mp->width = width;
 		pix_mp->height = height;
 		if (pix_mp->pixelformat != V4L2_PIX_FMT_NV21M &&
 		    pix_mp->pixelformat != V4L2_PIX_FMT_NV21 &&
-		    pix_mp->pixelformat != V4L2_PIX_FMT_NV12)
+		    pix_mp->pixelformat != V4L2_PIX_FMT_NV12 &&
+		    !(ctx->venc->backend->v500_layout &&
+		      histb_venc_is_planar_420(pix_mp->pixelformat)))
 			pix_mp->pixelformat = V4L2_PIX_FMT_NV12M;
+		/* V500 planar 4:2:0 requires 16-byte aligned U/V stride (width/2). */
+		stride_align = histb_venc_is_planar_420(pix_mp->pixelformat) ? 32 : 16;
+		bytesperline = clamp_t(u32, pix_mp->plane_fmt[0].bytesperline,
+				       width, HISTB_VENC_MAX_STRIDE);
+		bytesperline = ALIGN(bytesperline, stride_align);
 		single = histb_venc_is_single_semiplanar(pix_mp->pixelformat);
 		pix_mp->field = V4L2_FIELD_NONE;
 		pix_mp->num_planes = single ? 1 : 2;
@@ -2414,9 +2626,7 @@ static void histb_venc_try_raw_format(struct histb_venc_ctx *ctx,
 		}
 	}
 	histb_venc_try_color(ctx, pix_mp);
-	/* The V500 path keeps its existing range. */
-	if (ctx->venc->backend->v500_layout ||
-	    pix_mp->quantization != V4L2_QUANTIZATION_FULL_RANGE)
+	if (pix_mp->quantization != V4L2_QUANTIZATION_FULL_RANGE)
 		pix_mp->quantization = V4L2_QUANTIZATION_LIM_RANGE;
 }
 
@@ -2748,6 +2958,14 @@ static int histb_venc_s_ctrl(struct v4l2_ctrl *ctrl)
 		/* SPS/PPS and CABAC mode must change on an IDR boundary. */
 		ctx->force_idr = true;
 		break;
+	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
+		ctx->h264_level = ctrl->val;
+		ctx->force_idr = true;
+		break;
+	case V4L2_CID_MPEG_VIDEO_HEVC_LEVEL:
+		ctx->hevc_level = ctrl->val;
+		ctx->force_idr = true;
+		break;
 	case V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE:
 		if (ctx->rc_job_pending)
 			return -EBUSY;
@@ -2766,28 +2984,31 @@ static int histb_venc_s_ctrl(struct v4l2_ctrl *ctrl)
 		ctx->force_idr = true;
 		break;
 	case V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_ENABLE:
-	case V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_IDC:
-	case V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_WIDTH:
-	case V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_HEIGHT:
-		if (ctx->dst.pix.pixelformat == V4L2_PIX_FMT_HEVC)
-			return -EINVAL;
-		if (ctx->rc_job_pending)
+		/* H.264 and HEVC share the VUI syntax. Apply a whole SAR tuple
+		 * between jobs, including when frame rate control is disabled.
+		 */
+		mutex_lock(&ctx->venc->launch_lock);
+		if (ctx->venc->curr_ctx == ctx) {
+			mutex_unlock(&ctx->venc->launch_lock);
 			return -EBUSY;
-		if (ctrl->id == V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_ENABLE)
-			ctx->sar_enabled = ctrl->val;
-		else if (ctrl->id == V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_IDC)
-			ctx->sar_idc = ctrl->val;
-		else if (ctrl->id == V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_WIDTH)
-			ctx->sar_width = ctrl->val;
-		else
-			ctx->sar_height = ctrl->val;
+		}
+		ctx->sar_enabled = ctrl->val;
+		ctx->sar_idc = ctx->sar_ctrls[HISTB_VENC_SAR_IDC]->val;
+		ctx->sar_width = ctx->sar_ctrls[HISTB_VENC_SAR_WIDTH]->val;
+		ctx->sar_height = ctx->sar_ctrls[HISTB_VENC_SAR_HEIGHT]->val;
 		ctx->force_idr = true;
+		mutex_unlock(&ctx->venc->launch_lock);
 		break;
 	case V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MODE:
-		ctx->slice_mode = ctrl->val;
-		break;
 	case V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_MB:
-		ctx->slice_max_mb = ctrl->val;
+		if (ctx->venc->backend->v500_layout &&
+		    (vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)) ||
+		     vb2_is_streaming(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx))))
+			return -EBUSY;
+		if (ctrl->id == V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MODE)
+			ctx->slice_mode = ctrl->val;
+		else
+			ctx->slice_max_mb = ctrl->val;
 		break;
 	case V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MAX_BYTES:
 		ctx->slice_max_bytes = ctrl->val;
@@ -2893,6 +3114,8 @@ static int histb_venc_open(struct file *file)
 	ctx->gop_size = 50;
 	ctx->bitrate = HISTB_VENC_DEFAULT_BITRATE;
 	ctx->profile = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH;
+	ctx->h264_level = V4L2_MPEG_VIDEO_H264_LEVEL_4_1;
+	ctx->hevc_level = V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1;
 	ctx->timeperframe.numerator = 1;
 	ctx->timeperframe.denominator = HISTB_VENC_DEFAULT_FPS;
 	ctx->frame_rc = true;
@@ -2902,7 +3125,7 @@ static int histb_venc_open(struct file *file)
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 	file->private_data = &ctx->fh;
 
-	v4l2_ctrl_handler_init(&ctx->ctrl_handler, 20);
+	v4l2_ctrl_handler_init(&ctx->ctrl_handler, 24);
 	v4l2_ctrl_new_std(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
 			  V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP,
 			  0, 51, 1, HISTB_VENC_DEFAULT_QP);
@@ -2936,18 +3159,26 @@ static int histb_venc_open(struct file *file)
 			       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE) |
 			       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
 			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
-	v4l2_ctrl_new_std(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
-			  V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_WIDTH,
-			  1, 65535, 1, 1);
-	v4l2_ctrl_new_std(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
-			  V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_HEIGHT,
-			  1, 65535, 1, 1);
 	v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
-			       V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_IDC,
-			       V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_EXTENDED,
-			       0, V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_1x1);
-	v4l2_ctrl_new_std(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
-			  V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_ENABLE, 0, 1, 1, 0);
+			       V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+			       V4L2_MPEG_VIDEO_H264_LEVEL_4_2,
+			       0, V4L2_MPEG_VIDEO_H264_LEVEL_4_1);
+	ctx->sar_ctrls[HISTB_VENC_SAR_ENABLE] =
+		v4l2_ctrl_new_std(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
+				  V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_ENABLE, 0, 1, 1, 0);
+	ctx->sar_ctrls[HISTB_VENC_SAR_IDC] =
+		v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
+				       V4L2_CID_MPEG_VIDEO_H264_VUI_SAR_IDC,
+				       V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_EXTENDED,
+				       0, V4L2_MPEG_VIDEO_H264_VUI_SAR_IDC_1x1);
+	ctx->sar_ctrls[HISTB_VENC_SAR_WIDTH] =
+		v4l2_ctrl_new_std(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
+				  V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_WIDTH,
+				  1, 65535, 1, 1);
+	ctx->sar_ctrls[HISTB_VENC_SAR_HEIGHT] =
+		v4l2_ctrl_new_std(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
+				  V4L2_CID_MPEG_VIDEO_H264_VUI_EXT_SAR_HEIGHT,
+				  1, 65535, 1, 1);
 	ctrl = v4l2_ctrl_new_std(&ctx->ctrl_handler, NULL,
 				 V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR,
 				 0, 1, 1, 1);
@@ -2967,14 +3198,22 @@ static int histb_venc_open(struct file *file)
 			0, V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
 		if (ctrl)
 			ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+		v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
+			V4L2_CID_MPEG_VIDEO_HEVC_LEVEL, V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1,
+			0, V4L2_MPEG_VIDEO_HEVC_LEVEL_4_1);
 	}
 	if (venc->backend->multislice) {
+		/* V500 list-buffer mode supports row limits, not byte limits. */
 		v4l2_ctrl_new_std_menu(&ctx->ctrl_handler, &histb_venc_ctrl_ops,
 				       V4L2_CID_MPEG_VIDEO_MULTI_SLICE_MODE,
+				       venc->backend->v500_layout ?
+				       V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_MB :
 				       V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_MAX_BYTES,
 				       0, V4L2_MPEG_VIDEO_MULTI_SLICE_MODE_SINGLE);
 		v4l2_ctrl_new_custom(&ctx->ctrl_handler, &histb_venc_slice_max_mb_cfg, NULL);
-		v4l2_ctrl_new_custom(&ctx->ctrl_handler, &histb_venc_slice_max_bytes_cfg, NULL);
+		if (!venc->backend->v500_layout)
+			v4l2_ctrl_new_custom(&ctx->ctrl_handler,
+					     &histb_venc_slice_max_bytes_cfg, NULL);
 	}
 	if (venc->backend->roi)
 		ctx->roi_ctrl = v4l2_ctrl_new_custom(&ctx->ctrl_handler,
@@ -2992,6 +3231,7 @@ static int histb_venc_open(struct file *file)
 		ret = ctx->ctrl_handler.error;
 		goto free_fh;
 	}
+	v4l2_ctrl_cluster(ARRAY_SIZE(ctx->sar_ctrls), ctx->sar_ctrls);
 	ctx->fh.ctrl_handler = &ctx->ctrl_handler;
 
 	m2m_ctx = v4l2_m2m_ctx_init(venc->m2m_dev, ctx, histb_venc_queue_init);
@@ -3077,7 +3317,7 @@ static int histb_venc_runtime_resume(struct device *dev)
 	udelay(10);
 
 	writel(0, venc->regs + HISTB_VENC_INTMASK(venc));
-	writel(HISTB_VENC_INT_ALL(venc), venc->regs + HISTB_VENC_INTCLR(venc));
+	writel(HISTB_VENC_INT_ACK(venc), venc->regs + HISTB_VENC_INTCLR(venc));
 	enable_irq(venc->irq);
 	WRITE_ONCE(venc->engine_faulted, false);
 
@@ -3093,7 +3333,7 @@ static int histb_venc_runtime_suspend(struct device *dev)
 	disable_irq(venc->irq);
 	if (!faulted) {
 		writel(0, venc->regs + HISTB_VENC_INTMASK(venc));
-		writel(HISTB_VENC_INT_ALL(venc), venc->regs + HISTB_VENC_INTCLR(venc));
+		writel(HISTB_VENC_INT_ACK(venc), venc->regs + HISTB_VENC_INTCLR(venc));
 	}
 	reset_control_assert(venc->reset);
 	if (venc->backend->smmu_reset)
@@ -3163,9 +3403,10 @@ static const struct histb_venc_backend histb_venc_v500_backend = {
 	.name = "mv310-v500",
 	.status_reg = HISTB_V500_STATUS, .int_mask_reg = HISTB_V500_INT_MASK,
 	.int_clear_reg = HISTB_V500_INT_CLEAR, .start_reg = HISTB_V500_START,
-	.int_all = 0xcd, .num_clocks = 3, .core_clock = "core",
+	.int_all = HISTB_V500_FRAME_IRQS, .num_clocks = 3, .core_clock = "core",
 	.core_reset = "core", .smmu_reset = "smmu",
 	.min_width = 256, .min_height = 128, .hevc = true,
+	.packed_yuv = true, .multislice = true,
 	.v500_layout = true, .setup = histb_venc_setup_v500,
 	.reset_smmu = histb_venc_reset_smmu_v500,
 	.alloc_recon = histb_venc_alloc_recon_v500,

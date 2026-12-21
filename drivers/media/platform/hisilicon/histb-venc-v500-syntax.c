@@ -13,7 +13,7 @@
 #include "histb-venc-v500-syntax.h"
 
 struct v500_bits {
-	u8 data[64];
+	u8 data[80];
 	unsigned int count;
 	bool overflow;
 };
@@ -104,7 +104,8 @@ static int v500_nal(struct v500_annexb *out, u8 type,
 	return out->overflow ? -ENOSPC : 0;
 }
 
-static void v500_profile_tier_level(struct v500_bits *bits, bool progressive)
+static void v500_profile_tier_level(struct v500_bits *bits, bool progressive,
+				    u8 level_idc)
 {
 	v500_put(bits, 0, 2); /* general_profile_space */
 	v500_put(bits, 0, 1); /* general_tier_flag: Main tier */
@@ -117,10 +118,10 @@ static void v500_profile_tier_level(struct v500_bits *bits, bool progressive)
 	v500_put(bits, 0, 32); /* reserved constraint bits */
 	v500_put(bits, 0, 12);
 	/* BSP writes zero here, which is not a defined HEVC level. */
-	v500_put(bits, 153, 8); /* Main level 5.1 */
+	v500_put(bits, level_idc ? level_idc : 153, 8);
 }
 
-static void v500_vps(struct v500_bits *bits)
+static void v500_vps(struct v500_bits *bits, u8 level_idc)
 {
 	v500_put(bits, 0, 4); /* vps_video_parameter_set_id */
 	v500_put(bits, 3, 2); /* vps_base_layer_internal/available_flag */
@@ -128,7 +129,7 @@ static void v500_vps(struct v500_bits *bits)
 	v500_put(bits, 0, 3); /* vps_max_sub_layers_minus1 */
 	v500_put(bits, 1, 1); /* vps_temporal_id_nesting_flag */
 	v500_put(bits, 0xffff, 16);
-	v500_profile_tier_level(bits, true);
+	v500_profile_tier_level(bits, true, level_idc);
 	v500_put(bits, 1, 1); /* vps_sub_layer_ordering_info_present_flag */
 	v500_ue(bits, 1); /* vps_max_dec_pic_buffering_minus1 */
 	v500_ue(bits, 0); /* vps_max_num_reorder_pics */
@@ -140,16 +141,25 @@ static void v500_vps(struct v500_bits *bits)
 	v500_trailing(bits);
 }
 
-static void v500_sps(struct v500_bits *bits, u32 width, u32 height)
+static void v500_sps(struct v500_bits *bits, u32 width, u32 height,
+		     const struct histb_venc_v500_color *color)
 {
 	u32 coded_width = ALIGN(width, 8);
 	u32 coded_height = ALIGN(height, 8);
 	bool cropped = coded_width != width || coded_height != height;
+	bool full_range = color && color->full_range;
+	bool colour_description = color && color->colour_description;
+	bool hlg = color && color->hlg;
+	bool pq = color && color->pq;
+	bool bt2020 = hlg || pq;
+	bool sar = color && color->sar_enabled;
+	bool vui = sar || full_range || colour_description;
+	u8 level_idc = color ? color->level_idc : 0;
 
 	v500_put(bits, 0, 4); /* sps_video_parameter_set_id */
 	v500_put(bits, 0, 3); /* sps_max_sub_layers_minus1 */
 	v500_put(bits, 1, 1); /* sps_temporal_id_nesting_flag */
-	v500_profile_tier_level(bits, false);
+	v500_profile_tier_level(bits, false, level_idc);
 	v500_ue(bits, 0); /* sps_seq_parameter_set_id */
 	v500_ue(bits, 1); /* chroma_format_idc: 4:2:0 */
 	v500_ue(bits, coded_width);
@@ -192,7 +202,36 @@ static void v500_sps(struct v500_bits *bits, u32 width, u32 height)
 	v500_put(bits, 0, 1); /* long_term_ref_pics_present_flag */
 	v500_put(bits, 1, 1); /* sps_temporal_mvp_enabled_flag */
 	v500_put(bits, 0, 1); /* strong_intra_smoothing_enabled_flag */
-	v500_put(bits, 0, 1); /* vui_parameters_present_flag */
+	v500_put(bits, vui, 1); /* vui_parameters_present_flag */
+	if (vui) {
+		v500_put(bits, sar, 1); /* aspect_ratio_info_present_flag */
+		if (sar) {
+			v500_put(bits, color->sar_idc, 8);
+			if (color->sar_idc == 255) {
+				v500_put(bits, color->sar_width, 16);
+				v500_put(bits, color->sar_height, 16);
+			}
+		}
+		v500_put(bits, 0, 1); /* overscan_info_present_flag */
+		v500_put(bits, full_range || colour_description, 1); /* video_signal_type_present_flag */
+		if (full_range || colour_description) {
+			v500_put(bits, 5, 3); /* video_format: unspecified */
+			v500_put(bits, full_range, 1); /* video_full_range_flag */
+			v500_put(bits, colour_description, 1); /* colour_description_present_flag */
+			if (colour_description) {
+				v500_put(bits, bt2020 ? 9 : 1, 8); /* colour_primaries */
+				v500_put(bits, pq ? 16 : (hlg ? 18 : 1), 8); /* transfer_characteristics */
+				v500_put(bits, bt2020 ? 9 : 1, 8); /* matrix_coeffs */
+			}
+		}
+		v500_put(bits, 0, 1); /* chroma_loc_info_present_flag */
+		v500_put(bits, 0, 1); /* neutral_chroma_indication_flag */
+		v500_put(bits, 0, 1); /* field_seq_flag */
+		v500_put(bits, 0, 1); /* frame_field_info_present_flag */
+		v500_put(bits, 0, 1); /* default_display_window_flag */
+		v500_put(bits, 0, 1); /* vui_timing_info_present_flag */
+		v500_put(bits, 0, 1); /* bitstream_restriction_flag */
+	}
 	v500_put(bits, 0, 1); /* sps_extension_present_flag */
 	v500_trailing(bits);
 }
@@ -234,8 +273,9 @@ static void v500_pps(struct v500_bits *bits)
 	v500_trailing(bits);
 }
 
-int histb_venc_v500_hevc_parameter_sets(u32 width, u32 height, u8 *dst,
-				       size_t capacity, size_t *bytes)
+int histb_venc_v500_hevc_parameter_sets_color(
+	u32 width, u32 height, const struct histb_venc_v500_color *color,
+	u8 *dst, size_t capacity, size_t *bytes)
 {
 	struct v500_annexb out = { .data = dst, .capacity = capacity };
 	struct v500_bits bits = {};
@@ -247,12 +287,12 @@ int histb_venc_v500_hevc_parameter_sets(u32 width, u32 height, u8 *dst,
 	if (!dst || !v500_dimensions_valid(width, height))
 		return -EINVAL;
 
-	v500_vps(&bits);
+	v500_vps(&bits, color ? color->level_idc : 0);
 	ret = v500_nal(&out, 32, &bits);
 	if (ret)
 		return ret;
 	memset(&bits, 0, sizeof(bits));
-	v500_sps(&bits, width, height);
+	v500_sps(&bits, width, height, color);
 	ret = v500_nal(&out, 33, &bits);
 	if (ret)
 		return ret;
@@ -263,6 +303,13 @@ int histb_venc_v500_hevc_parameter_sets(u32 width, u32 height, u8 *dst,
 		return ret;
 	*bytes = out.count;
 	return 0;
+}
+
+int histb_venc_v500_hevc_parameter_sets(u32 width, u32 height, u8 *dst,
+				       size_t capacity, size_t *bytes)
+{
+	return histb_venc_v500_hevc_parameter_sets_color(width, height, NULL,
+							 dst, capacity, bytes);
 }
 
 static int v500_register_bits(const struct v500_bits *bits, u32 *words,

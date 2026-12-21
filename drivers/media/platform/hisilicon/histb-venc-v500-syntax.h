@@ -45,6 +45,21 @@ struct histb_venc_v500_slice {
  * Returns zero or -EINVAL/-ENOSPC. *bytes is zero on error; dst may be partial
  * after -ENOSPC. No Main10, B, tiles, WPP or weighted prediction are supported.
  */
+struct histb_venc_v500_color {
+	bool colour_description;
+	bool hlg;
+	bool pq;
+	bool full_range;
+	u8 level_idc;
+	bool sar_enabled;
+	u8 sar_idc;
+	u16 sar_width;
+	u16 sar_height;
+};
+
+int histb_venc_v500_hevc_parameter_sets_color(
+	u32 width, u32 height, const struct histb_venc_v500_color *color,
+	u8 *dst, size_t capacity, size_t *bytes);
 int histb_venc_v500_hevc_parameter_sets(u32 width, u32 height, u8 *dst,
 				       size_t capacity, size_t *bytes);
 int histb_venc_v500_hevc_slice(const struct histb_venc_v500_picture *picture,

@@ -12,14 +12,24 @@
 #define HISTB_V500_START 0x0008
 #define HISTB_V500_STATUS 0x3004
 #define HISTB_V500_DONE BIT(0)
-#define HISTB_V500_ERRORS (BIT(2) | BIT(3) | BIT(6) | BIT(7))
+#define HISTB_V500_SLICE_DONE BIT(1)
+#define HISTB_V500_BUF_FULL BIT(2)
+#define HISTB_V500_BITS_OVERFLOW BIT(3)
+#define HISTB_V500_ERRORS (HISTB_V500_BUF_FULL | HISTB_V500_BITS_OVERFLOW | BIT(6) | BIT(7))
+#define HISTB_V500_FRAME_IRQS (HISTB_V500_DONE | HISTB_V500_ERRORS)
+#define HISTB_V500_SPLIT_SLOTS 4
+#define HISTB_V500_STREAM_LENGTH(i) (0x3844 + 8 * (i))
+#define HISTB_V500_STREAM_TAIL(i) (0x3848 + 8 * (i))
+#define HISTB_V500_STREAM_LENGTH_MASK GENMASK(28, 0)
+#define HISTB_V500_STREAM_PADDING_MASK GENMASK(6, 0)
+#define HISTB_V500_STREAM_FRAME_END BIT(31)
 
 /* Word offsets match venc_hal_ext.h's 32-bit wire layout. No host pointers. */
 struct histb_v500_config {
 	u32 reserved_base;
 	struct {
 		u32 protocol, profile, width, height;
-		u32 split_enable, split_mode, split_size, csc, secure;
+		u32 split_enable, reserved_split_mode, split_size, csc, secure;
 		u32 low_delay, timeout, pt_bits, parameter_set, ddr_mode;
 	} control;
 	struct {
