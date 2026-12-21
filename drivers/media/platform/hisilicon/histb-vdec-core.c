@@ -898,6 +898,9 @@ struct histb_vdec_cached_buf {
 	void *cpu;
 	dma_addr_t dma;
 	size_t size;
+	bool uncached;
+	bool cpu_mapped;
+	bool cpu_dirty;
 	refcount_t refs;
 	struct vb2_vmarea_handler handler;
 };
@@ -916,13 +919,38 @@ static void *histb_vdec_cached_alloc(struct vb2_buffer *vb,
 
 	buf->dev = get_device(ctx->vdec->capture_dev);
 	buf->size = PAGE_ALIGN(size);
-	buf->cpu = dma_alloc_noncoherent(buf->dev, buf->size, &buf->dma,
-					DMA_BIDIRECTIONAL, GFP_KERNEL);
+	buf->uncached = ctx->vdec->mv310 &&
+		(ctx->dst.pix.pixelformat == V4L2_PIX_FMT_NV12 ||
+		 ctx->dst.pix.pixelformat == V4L2_PIX_FMT_NV15 ||
+		 ctx->dst.pix.pixelformat == V4L2_PIX_FMT_HISTB_TILED_10);
+	if (buf->uncached) {
+		buf->cpu = dma_alloc_wc(buf->dev, buf->size, &buf->dma,
+					GFP_KERNEL | __GFP_NOWARN);
+		if (!buf->cpu && ctx->vdec->capture_dev != ctx->vdec->dev) {
+			put_device(buf->dev);
+			buf->dev = get_device(ctx->vdec->dev);
+			buf->cpu = dma_alloc_wc(buf->dev, buf->size, &buf->dma,
+						GFP_KERNEL);
+		}
+	} else {
+		buf->cpu = dma_alloc_noncoherent(buf->dev, buf->size, &buf->dma,
+						DMA_BIDIRECTIONAL,
+						GFP_KERNEL | __GFP_NOWARN);
+		if (!buf->cpu && ctx->vdec->capture_dev != ctx->vdec->dev) {
+			put_device(buf->dev);
+			buf->dev = get_device(ctx->vdec->dev);
+			buf->cpu = dma_alloc_noncoherent(buf->dev, buf->size,
+							 &buf->dma,
+							 DMA_BIDIRECTIONAL,
+							 GFP_KERNEL);
+		}
+	}
 	if (!buf->cpu) {
 		put_device(buf->dev);
 		kfree(buf);
 		return ERR_PTR(-ENOMEM);
 	}
+	buf->cpu_dirty = !buf->uncached;
 	refcount_set(&buf->refs, 1);
 	buf->handler.refcount = &buf->refs;
 	buf->handler.put = histb_vdec_cached_put;
@@ -933,8 +961,11 @@ static void *histb_vdec_cached_alloc(struct vb2_buffer *vb,
 
 static void histb_vdec_cached_free(struct histb_vdec_cached_buf *buf)
 {
-	dma_free_noncoherent(buf->dev, buf->size, buf->cpu, buf->dma,
-			     DMA_BIDIRECTIONAL);
+	if (buf->uncached)
+		dma_free_wc(buf->dev, buf->size, buf->cpu, buf->dma);
+	else
+		dma_free_noncoherent(buf->dev, buf->size, buf->cpu, buf->dma,
+				     DMA_BIDIRECTIONAL);
 	put_device(buf->dev);
 	kfree(buf);
 }
@@ -966,9 +997,11 @@ static void histb_vdec_cached_prepare(void *buf_priv)
 {
 	struct histb_vdec_cached_buf *buf = buf_priv;
 
-	if (buf)
+	if (buf && !buf->uncached && (buf->cpu_mapped || buf->cpu_dirty)) {
 		dma_sync_single_for_device(buf->dev, buf->dma, buf->size,
 					   DMA_BIDIRECTIONAL);
+		buf->cpu_dirty = false;
+	}
 }
 
 /* Called before the CPU reads what the hardware wrote. */
@@ -976,7 +1009,7 @@ static void histb_vdec_cached_finish(void *buf_priv)
 {
 	struct histb_vdec_cached_buf *buf = buf_priv;
 
-	if (buf)
+	if (buf && !buf->uncached && buf->cpu_mapped)
 		dma_sync_single_for_cpu(buf->dev, buf->dma, buf->size,
 					DMA_BIDIRECTIONAL);
 }
@@ -994,13 +1027,19 @@ static struct sg_table *histb_vdec_cached_dmabuf_map(
 	if (!sgt)
 		return ERR_PTR(-ENOMEM);
 
-	ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
+	if (buf->uncached)
+		ret = dma_get_sgtable_attrs(buf->dev, sgt, buf->cpu, buf->dma,
+					    buf->size, DMA_ATTR_WRITE_COMBINE);
+	else {
+		ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
+		if (!ret)
+			sg_set_page(sgt->sgl, virt_to_page(buf->cpu), buf->size, 0);
+	}
 	if (ret) {
 		kfree(sgt);
 		return ERR_PTR(ret);
 	}
 
-	sg_set_page(sgt->sgl, virt_to_page(buf->cpu), buf->size, 0);
 	ret = dma_map_sgtable(attach->dev, sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
 	if (ret) {
 		sg_free_table(sgt);
@@ -1027,7 +1066,17 @@ static int histb_vdec_cached_mmap(void *buf_priv, struct vm_area_struct *vma)
 
 	if (!buf)
 		return -ENODEV;
-	ret = dma_mmap_pages(buf->dev, vma, buf->size, virt_to_page(buf->cpu));
+	if (buf->uncached) {
+		ret = dma_mmap_wc(buf->dev, vma, buf->cpu, buf->dma, buf->size);
+	} else {
+		if (!buf->cpu_mapped) {
+			dma_sync_single_for_cpu(buf->dev, buf->dma, buf->size,
+						DMA_BIDIRECTIONAL);
+			buf->cpu_mapped = true;
+		}
+		ret = dma_mmap_pages(buf->dev, vma, buf->size,
+				     virt_to_page(buf->cpu));
+	}
 	if (ret)
 		return ret;
 
@@ -1050,7 +1099,12 @@ static int histb_vdec_cached_dmabuf_vmap(struct dma_buf *dbuf,
 {
 	struct histb_vdec_cached_buf *buf = dbuf->priv;
 
-	/* The allocation already has a cacheable kernel mapping for its lifetime. */
+	if (!buf->uncached && !buf->cpu_mapped) {
+		dma_sync_single_for_cpu(buf->dev, buf->dma, buf->size,
+					DMA_BIDIRECTIONAL);
+		buf->cpu_mapped = true;
+	}
+	/* The allocation already has a kernel mapping for its lifetime. */
 	iosys_map_set_vaddr(map, buf->cpu);
 	return 0;
 }
@@ -1058,14 +1112,24 @@ static int histb_vdec_cached_dmabuf_vmap(struct dma_buf *dbuf,
 static int histb_vdec_cached_dmabuf_begin_cpu_access(struct dma_buf *dbuf,
 					 enum dma_data_direction dir)
 {
-	histb_vdec_cached_finish(dbuf->priv);
+	struct histb_vdec_cached_buf *buf = dbuf->priv;
+
+	if (buf && !buf->uncached)
+		dma_sync_single_for_cpu(buf->dev, buf->dma, buf->size,
+					DMA_BIDIRECTIONAL);
 	return 0;
 }
 
 static int histb_vdec_cached_dmabuf_end_cpu_access(struct dma_buf *dbuf,
 					 enum dma_data_direction dir)
 {
-	histb_vdec_cached_prepare(dbuf->priv);
+	struct histb_vdec_cached_buf *buf = dbuf->priv;
+
+	if (buf && !buf->uncached) {
+		dma_sync_single_for_device(buf->dev, buf->dma, buf->size,
+					   DMA_BIDIRECTIONAL);
+		buf->cpu_dirty = false;
+	}
 	return 0;
 }
 
@@ -1206,8 +1270,18 @@ static int histb_vdec_capture_begin_cpu_access(struct vb2_buffer *vb)
 		return -EINVAL;
 	mem = vb->planes[0].mem_priv;
 	if (!mem->cpu_synced) {
-		if (mem->ops->finish)
+		if (mem->ops == &histb_vdec_cached_memops) {
+			struct histb_vdec_cached_buf *buf = mem->priv;
+
+			if (buf && !buf->uncached) {
+				dma_sync_single_for_cpu(buf->dev, buf->dma,
+							buf->size,
+							DMA_BIDIRECTIONAL);
+				buf->cpu_dirty = true;
+			}
+		} else if (mem->ops->finish) {
 			mem->ops->finish(mem->priv);
+		}
 		mem->cpu_synced = true;
 	}
 	return 0;
@@ -1221,8 +1295,19 @@ static void histb_vdec_capture_publish_cpu_write(struct vb2_buffer *vb)
 {
 	struct histb_vdec_capture_mem *mem = vb->planes[0].mem_priv;
 
-	if (mem->ops == &histb_vdec_cached_memops)
-		histb_vdec_capture_prepare(mem);
+	if (mem->ops == &histb_vdec_cached_memops) {
+		struct histb_vdec_cached_buf *buf = mem->priv;
+
+		if (buf && !buf->uncached) {
+			dma_sync_single_for_device(buf->dev, buf->dma,
+						   buf->size,
+						   DMA_BIDIRECTIONAL);
+			buf->cpu_dirty = false;
+		} else if (buf) {
+			dma_wmb();
+		}
+		mem->cpu_synced = false;
+	}
 }
 
 static void *histb_vdec_capture_attach_dmabuf(struct vb2_buffer *vb,
@@ -1419,8 +1504,7 @@ static bool histb_vdec_is_stateless_format(u32 pixelformat)
 
 static bool histb_vdec_supports_ht10(const struct histb_vdec_ctx *ctx)
 {
-	return !ctx->vdec->mv310 &&
-		ctx->src.pix.pixelformat == V4L2_PIX_FMT_HEVC_SLICE &&
+	return ctx->src.pix.pixelformat == V4L2_PIX_FMT_HEVC_SLICE &&
 		!(ctx->src.pix.width & 3) && !(ctx->src.pix.height & 1);
 }
 
@@ -3090,6 +3174,7 @@ histb_vdec_alloc_decoded_buffers(struct histb_vdec_ctx *ctx,
 			dma_sync_single_for_device(dev, decoded->pmv.dma,
 						   decoded->pmv.size,
 						   DMA_BIDIRECTIONAL);
+		decoded->pmv.cpu_owned = false;
 	}
 	return 0;
 }
@@ -3171,9 +3256,11 @@ static void histb_vdec_sync_surface_for_device(
 		struct histb_vdec_ctx *ctx, struct histb_vdec_dma_buffer *surface,
 		bool noncoherent)
 {
-	/* A pipelined HEVC request may reuse a reference before VPSS returns
-	 * CPU ownership; still publish the completed device writes. */
-	if (noncoherent)
+	/*
+	 * Device writes (VDH/VPSS) go straight to DRAM; only flush CPU cache
+	 * lines when the CPU actually touched or mapped this surface.
+	 */
+	if (noncoherent && surface->cpu_owned)
 		dma_sync_single_for_device(ctx->vdec->dev, surface->dma,
 					   surface->size, DMA_BIDIRECTIONAL);
 	surface->cpu_owned = false;
@@ -3393,6 +3480,8 @@ static int histb_vdec_copy_vc1_skipped_surface(
 					decoded->pmv.size, DMA_BIDIRECTIONAL);
 	latest->tile.cpu_owned = true;
 	decoded->tile.cpu_owned = true;
+	latest->pmv.cpu_owned = true;
+	decoded->pmv.cpu_owned = true;
 	memcpy(decoded->tile.cpu, latest->tile.cpu, decoded->tile.size);
 	memcpy(decoded->pmv.cpu, latest->pmv.cpu, decoded->pmv.size);
 	histb_vdec_sync_vc1_anchor_for_device(ctx, latest);
@@ -4533,10 +4622,10 @@ static int histb_vdec_copy_capture_from(struct histb_vdec_ctx *ctx,
 	}
 	ret = histb_vpss_detile(ctx->vdec->vpss, &frame);
 	if (!ret) {
-		/* Native NV15 is device-written; vb2 finish acquires CPU ownership. */
-		if (nv15)
-			return 0;
-		/* Acquire CPU ownership before range mapping or userspace access. */
+		/* Native DMA output needs no CPU cache sync unless touched on CPU. */
+		if (nv15 || (dst_dma && !monochrome))
+			return histb_vdec_apply_vc1_range_map(ctx, dst_buf, dst);
+		/* Acquire CPU ownership before monochrome fill or range mapping. */
 		ret = histb_vdec_capture_begin_cpu_access(&dst_buf->vb2_buf);
 		if (ret)
 			return ret;
@@ -8555,6 +8644,7 @@ static int histb_vdec_prepare_mpeg2_messages(
 						decoded->pmv.size,
 						DMA_BIDIRECTIONAL);
 			memset(decoded->pmv.cpu, 0, decoded->pmv.size);
+			decoded->pmv.cpu_owned = true;
 		}
 	} else if (!decoded->tile.cpu || !decoded->pmv.cpu) {
 		return -EINVAL;
@@ -9015,6 +9105,7 @@ histb_vdec_prepare_messages(struct histb_vdec_ctx *ctx,
 						decoded->pmv.size,
 						DMA_BIDIRECTIONAL);
 			memset(decoded->pmv.cpu, 0, decoded->pmv.size);
+			decoded->pmv.cpu_owned = true;
 		}
 	} else if (!decoded->tile.cpu || !decoded->pmv.cpu) {
 		return -EINVAL;
@@ -10804,12 +10895,6 @@ static int histb_vdec_begin_hevc_pipeline(struct histb_vdec_ctx *ctx)
 		return -EPIPE;
 
 	decoded = histb_vdec_decoded_buffer(dst);
-	if (decoded->pmv.cpu) {
-		if (decoded->pmv_noncoherent)
-			dma_sync_single_for_cpu(vdec->dev, decoded->pmv.dma,
-						decoded->pmv.size, DMA_BIDIRECTIONAL);
-		decoded->pmv.cpu_owned = true;
-	}
 
 	draining = v4l2_m2m_is_last_draining_src_buf(m2m_ctx, src);
 	histb_vdec_prepare_capture_buffer(ctx, src, dst, VB2_BUF_STATE_DONE,
@@ -15781,6 +15866,21 @@ static int histb_vdec_queue_setup(struct vb2_queue *vq,
 		histb_vdec_get_q_data(ctx, vq->type);
 	u32 size = READ_ONCE(q_data->pix.sizeimage);
 
+	if (!V4L2_TYPE_IS_OUTPUT(vq->type) &&
+	    ctx->src.pix.pixelformat == V4L2_PIX_FMT_AVS2) {
+		/*
+		 * AVS2 owns an internal DPB and copies/detiles into CAPTURE
+		 * buffers on emit; cap pool size so 4K P010 leaves CMA for
+		 * internal DPB surfaces and VENC, while keeping at least 4
+		 * buffers to avoid M2M transcode pipeline deadlock.
+		 */
+		u32 max_cap = max_t(u32, 4U,
+				    (u32)((96U * SZ_1M) / max_t(u32, size, 1U)));
+
+		if (*nbuffers > max_cap)
+			*nbuffers = max_cap;
+	}
+
 	if (*nplanes)
 		return *nplanes != 1 || sizes[0] < size ?
 		       -EINVAL : 0;
@@ -16221,7 +16321,7 @@ static bool histb_vdec_supports_p010(const struct histb_vdec_ctx *ctx)
 
 static bool histb_vdec_supports_nv15(const struct histb_vdec_ctx *ctx)
 {
-	return histb_vdec_supports_ht10(ctx);
+	return !ctx->vdec->mv310 && histb_vdec_supports_ht10(ctx);
 }
 
 static int histb_vdec_enum_fmt(struct file *file, void *priv,
@@ -16237,32 +16337,25 @@ static int histb_vdec_enum_fmt(struct file *file, void *priv,
 			f->pixelformat = V4L2_PIX_FMT_NV21;
 			return 0;
 		}
-		switch (f->index) {
-		case 0:
-			f->pixelformat = V4L2_PIX_FMT_NV12;
-			break;
-		case 1:
-			if (!histb_vdec_supports_p010(ctx))
-				return -EINVAL;
-			f->pixelformat = V4L2_PIX_FMT_P010;
-			break;
-		case 2:
-			if (!histb_vdec_supports_nv15(ctx))
-				return -EINVAL;
-			f->pixelformat = V4L2_PIX_FMT_NV15;
+		u32 fmts[4];
+		unsigned int n = 0;
+
+		fmts[n++] = V4L2_PIX_FMT_NV12;
+		if (histb_vdec_supports_p010(ctx))
+			fmts[n++] = V4L2_PIX_FMT_P010;
+		if (histb_vdec_supports_nv15(ctx))
+			fmts[n++] = V4L2_PIX_FMT_NV15;
+		if (histb_vdec_supports_ht10(ctx))
+			fmts[n++] = V4L2_PIX_FMT_HISTB_TILED_10;
+		if (f->index >= n)
+			return -EINVAL;
+		f->pixelformat = fmts[f->index];
+		if (f->pixelformat == V4L2_PIX_FMT_NV15)
 			strscpy(f->description, "10-bit Y/UV 4:2:0 (NV15)",
 				sizeof(f->description));
-			break;
-		case 3:
-			if (!histb_vdec_supports_ht10(ctx))
-				return -EINVAL;
-			f->pixelformat = V4L2_PIX_FMT_HISTB_TILED_10;
-			strscpy(f->description, "CV200 VDH tiled 10-bit 4:2:0",
+		else if (f->pixelformat == V4L2_PIX_FMT_HISTB_TILED_10)
+			strscpy(f->description, "HiSTB VDH tiled 10-bit 4:2:0",
 				sizeof(f->description));
-			break;
-		default:
-			return -EINVAL;
-		}
 		return 0;
 	}
 	if (f->index >= backend->num_formats)
@@ -16309,8 +16402,15 @@ static int histb_vdec_enum_framesizes(struct file *file, void *priv,
 		};
 		return 0;
 	}
-	if (fsize->pixel_format == V4L2_PIX_FMT_NV15 ||
-	    fsize->pixel_format == V4L2_PIX_FMT_HISTB_TILED_10) {
+	if (fsize->pixel_format == V4L2_PIX_FMT_NV15) {
+		if (fsize->index || !histb_vdec_supports_nv15(ctx))
+			return -EINVAL;
+		fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+		fsize->discrete.width = ctx->src.pix.width;
+		fsize->discrete.height = ctx->src.pix.height;
+		return 0;
+	}
+	if (fsize->pixel_format == V4L2_PIX_FMT_HISTB_TILED_10) {
 		if (fsize->index || !histb_vdec_supports_ht10(ctx))
 			return -EINVAL;
 		fsize->type = V4L2_FRMSIZE_TYPE_DISCRETE;
@@ -16451,7 +16551,11 @@ static void histb_vdec_try_output_format(struct histb_vdec_ctx *ctx,
 	/* QBUF must fit an initial keyframe even before SOURCE_CHANGE. */
 	if (histb_vdec_is_vp6_format(pixelformat))
 		pix->sizeimage = max(pix->sizeimage, max_t(u32, SZ_64K, width * height));
-	else if (histb_vdec_is_rv_format(pixelformat) && !pix->sizeimage)
+	else if (pixelformat == V4L2_PIX_FMT_AVS2)
+		pix->sizeimage = max_t(u32, pix->sizeimage ?: HISTB_VDEC_DEFAULT_BITSTREAM, SZ_2M);
+	else if ((histb_vdec_is_rv_format(pixelformat) ||
+		  pixelformat == V4L2_PIX_FMT_MPEG1 ||
+		  pixelformat == V4L2_PIX_FMT_MPEG4) && !pix->sizeimage)
 		pix->sizeimage = HISTB_VDEC_DEFAULT_BITSTREAM;
 	pix->sizeimage = clamp_t(u32, pix->sizeimage,
 				 HISTB_VDEC_MIN_BITSTREAM, max_stream);
@@ -16484,7 +16588,6 @@ static void histb_vdec_try_capture_format(struct histb_vdec_ctx *ctx,
 	 * capture-format promise.
 	 */
 	if (vp6 || ht10 || nv15 || (ctx->vdec->mv310 && p010) ||
-	    ctx->src.pix.pixelformat == V4L2_PIX_FMT_AVS2 ||
 	    histb_vdec_is_rv_format(ctx->src.pix.pixelformat) ||
 	    (ctx->src.pix.width & 3) || (ctx->src.pix.height & 1)) {
 		width = ctx->src.pix.width;
@@ -16787,9 +16890,14 @@ static int histb_vdec_decoder_cmd(struct file *file, void *priv,
 			return -EINVAL;
 		mutex_lock(&ctx->avs2->lock);
 		if (dc->cmd == V4L2_DEC_CMD_START) {
-			v4l2_m2m_clear_state(m2m_ctx);
-			ctx->avs2->eos = false;
-			ctx->avs2->drain = false;
+			if (m2m_ctx->is_draining && !v4l2_m2m_has_stopped(m2m_ctx)) {
+				ret = -EBUSY;
+			} else {
+				v4l2_m2m_clear_state(m2m_ctx);
+				vb2_clear_last_buffer_dequeued(v4l2_m2m_get_dst_vq(m2m_ctx));
+				ctx->avs2->eos = false;
+				ctx->avs2->drain = false;
+			}
 		} else if (dc->cmd == V4L2_DEC_CMD_STOP) {
 			if (m2m_ctx->is_draining) {
 				ret = -EBUSY;
@@ -17018,14 +17126,15 @@ static long histb_vdec_default_ioctl(struct file *file, void *priv,
 	dma_addr_t field[4], output;
 	u32 stride = ctx->dst.pix.bytesperline;
 	u32 size = ctx->dst.pix.sizeimage;
-	bool mcdi = job->flags & HISTB_VPSS_DEI_MCDI_EN;
 	unsigned int i;
+	bool mcdi;
 	int ret;
 
 	if (cmd != VIDIOC_HISTB_VPSS_DEI)
 		return -ENOTTY;
 	if (!valid_prio)
 		return -EBUSY;
+	mcdi = job->flags & HISTB_VPSS_DEI_MCDI_EN;
 	if (job->flags & HISTB_VPSS_DEI_TNR_EN)
 		return -EOPNOTSUPP;
 	/* Both planes must keep the layout negotiated on CAPTURE. */
@@ -17084,6 +17193,8 @@ static long histb_vdec_default_ioctl(struct file *file, void *priv,
 	frame.output_stride = stride;
 	frame.top_field_first = job->flags & HISTB_VPSS_DEI_TOP_FIELD_FIRST;
 	frame.bottom_field = job->bottom_mask & BIT(1);
+	frame.field_bottom = job->bottom_mask;
+	frame.field_bottom_valid = true;
 	frame.pq = ctx->pq_settings;
 	if (mcdi) {
 		ret = histb_vpss_mcdi_process(ctx->vdec->vpss, &ctx->mcdi, &frame,

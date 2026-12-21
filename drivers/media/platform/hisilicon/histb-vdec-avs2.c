@@ -522,7 +522,9 @@ int histb_avs2_parse(struct histb_avs2_ctx *ctx, const u8 *data, u32 size,
 			au->reset_before = true;
 			valid = true;
 		} else if (code == 0xb3 || code == 0xb6) {
-			if (!valid || au->picture_present)
+			if (!valid)
+				return 0;
+			if (au->picture_present)
 				return -EINVAL;
 			ret = avs2_picture(&b, &au->sequence, &au->picture, code == 0xb3);
 			if (ret)
@@ -532,6 +534,8 @@ int histb_avs2_parse(struct histb_avs2_ctx *ctx, const u8 *data, u32 size,
 			struct histb_avs2_slice *sl;
 			u32 x, y, width, height;
 
+			if (!valid)
+				return 0;
 			if (!au->picture_present || au->slice_count >= HISTB_AVS2_SLICES)
 				return -EINVAL;
 			y = code;
@@ -744,7 +748,14 @@ void histb_avs2_complete(struct histb_avs2_ctx *ctx,
 	for (i = 0; i < HISTB_AVS2_SLOTS; i++) {
 		struct histb_avs2_frame *f = &ctx->frame[i];
 
-		if (job->remove & BIT(i))
+		/*
+		 * AVS2 RCS delta/remove are 6-bit (0..63); closed-GOP I-frames
+		 * reset DOI to 0 (bumping doi_epoch by 256), leaving older
+		 * regular reference slots unreachable.
+		 */
+		if ((job->remove & BIT(i)) ||
+		    (f->reference && !f->scene &&
+		     job->frame.doi - f->doi > 63))
 			f->reference = false;
 		if (job->frame.scene)
 			f->scene = false;

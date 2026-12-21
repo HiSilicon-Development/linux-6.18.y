@@ -25,8 +25,8 @@ int histb_v5r6_configure_clock(struct regmap *crg)
 	u32 mask = GENMASK(9, 8) | GENMASK(16, 12) | BIT(17);
 	int ret;
 
-	/* pdt's open callback selects 2; start clears skip and pulses LOAD. */
-	ret = regmap_update_bits(crg, 0x78, mask, FIELD_PREP(GENMASK(9, 8), 2));
+	/* Select full-rate VDH clock (sel=0), clear skip, and pulse LOAD. */
+	ret = regmap_update_bits(crg, 0x78, mask, FIELD_PREP(GENMASK(9, 8), 0));
 	if (ret)
 		return ret;
 	return regmap_update_bits(crg, 0x78, BIT(17), BIT(17));
