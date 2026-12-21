@@ -199,6 +199,26 @@
 			status = "disabled";
 		};
 
+		rtc0: rtc@1f002400 {
+			compatible = "mstar,mso9385-rtc";
+			reg = <0x0 0x1f002400 0x0 0x40>,
+			      <0x0 0x1f001c88 0x0 0x2>;
+			reg-names = "rtc", "pm-clock";
+			interrupts-extended = <&intc_irq0 GIC_SPI 0x17 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal12m>;
+			status = "disabled";
+		};
+
+		rtc1: rtc@1f002600 {
+			compatible = "mstar,mso9385-rtc";
+			reg = <0x0 0x1f002600 0x0 0x40>,
+			      <0x0 0x1f001c88 0x0 0x2>;
+			reg-names = "rtc", "pm-clock";
+			interrupts-extended = <&intc_irq0 GIC_SPI 0x1d IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&xtal12m>;
+			status = "disabled";
+		};
+
 		thermal: thermal@1f002800 {
 			compatible = "mstar,mso9385-thermal";
 			reg = <0x0 0x1f002800 0x0 0x200>,
@@ -211,6 +231,21 @@
 			compatible = "mstar,mso9385-socinfo";
 			reg = <0x0 0x1f003c00 0x0 0x200>,
 			      <0x0 0x1f203000 0x0 0x200>;
+		};
+
+		pm_efuse: efuse@1f0040a0 {
+			compatible = "mstar,mso9385-pm-efuse";
+			reg = <0x0 0x1f0040a0 0x0 0x20>;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				efuse_avs: avs@1ac {
+					reg = <0x1ac 0x4>;
+				};
+			};
 		};
 
 		wdt: watchdog@1f006000 {
@@ -240,8 +275,9 @@
 			compatible = "mstar,mso9385-cpufreq";
 			reg = <0x0 0x1f221400 0x0 0x200>,
 			      <0x0 0x1f203bf0 0x0 0x4>,
-			      <0x0 0x1f200a00 0x0 0x20>,
-			      <0x0 0x1f0040a0 0x0 0x20>;
+			      <0x0 0x1f200a00 0x0 0x20>;
+			nvmem-cells = <&efuse_avs>;
+			nvmem-cell-names = "avs";
 		};
 
 		uart0: serial@1f201300 {
@@ -285,7 +321,8 @@
 			reg = <0x0 0x1f222600 0x0 0x200>,
 			      <0x0 0x1f201790 0x0 0x4>,
 			      <0x0 0x1f247e00 0x0 0x200>,
-			      <0x0 0x1f203c00 0x0 0x200>;
+			      <0x0 0x1f203c00 0x0 0x200>,
+			      <0x0 0x1f2014f0 0x0 0x4>;
 			interrupts-extended = <&intc_irq0 GIC_SPI 0x37 IRQ_TYPE_LEVEL_HIGH>;
 			bus-width = <8>;
 			non-removable;
@@ -294,9 +331,26 @@
 			status = "disabled";
 		};
 
-		sha: crypto@1f341600 {
-			compatible = "mstar,mso9385-sha";
-			reg = <0x0 0x1f341600 0x0 0x108>;
+		crypto-bus {
+			compatible = "simple-bus";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			/*
+			 * MStar CRYPTO_DMA engine addresses MIU0 starting at
+			 * 0x00000000 while CPU DRAM starts at 0x20000000
+			 * (dma_addr = phys_addr - 0x20000000).
+			 */
+			dma-ranges = <0x0 0x00000000  0x0 0x20000000  0x0 0x80000000>;
+
+			sha: crypto@1f341600 {
+				compatible = "mstar,mso9385-crypto", "mstar,mso9385-sha";
+				reg = <0x0 0x1f341600 0x0 0x108>,
+				      <0x0 0x1f201528 0x0 0x08>,
+				      <0x0 0x1f2c2600 0x0 0x04>;
+				reg-names = "core", "clkgen", "miu-en";
+				interrupts-extended = <&intc_fiq0 GIC_SPI 0x38 IRQ_TYPE_LEVEL_HIGH>;
+			};
 		};
 
 		rng: rng@1f34384c {
@@ -461,9 +515,10 @@
 				      <0x0 0x1f201400 0x0 0x400>,
 				      <0x0 0x1f203c00 0x0 0x100>,
 				      <0x0 0x1f221300 0x0 0x20>,
-				      <0x0 0x1f2e2400 0x0 0x400>;
+				      <0x0 0x1f2e2400 0x0 0x400>,
+				      <0x0 0x1f201200 0x0 0x80>;
 				reg-names = "vpu", "hvd", "evd", "mvd", "clkgen",
-					    "chiptop", "evd-miu", "sram-pwr";
+					    "chiptop", "evd-miu", "sram-pwr", "bdma";
 				interrupt-parent = <&intc_irq0>;
 				interrupts = <GIC_SPI 0x28 IRQ_TYPE_LEVEL_HIGH>,
 					     <GIC_SPI 0x0d IRQ_TYPE_LEVEL_HIGH>;
@@ -501,7 +556,7 @@
 			gop: display@1f240400 {
 				compatible = "mstar,mso9385-gop";
 				reg = <0x0 0x1f240400 0x0 0x1e00>,
-				      <0x0 0x1f260000 0x0 0xe000>,
+				      <0x0 0x1f260000 0x0 0x10000>,
 				      <0x0 0x1f201600 0x0 0x200>,
 				      <0x0 0x1f206600 0x0 0x200>,
 				      <0x0 0x1f206200 0x0 0x200>,
@@ -517,13 +572,16 @@
 				      <0x0 0x1f2c7800 0x0 0x600>,
 				      <0x0 0x1f2e4000 0x0 0x800>,
 				      <0x0 0x1f201518 0x0 0x38>,
-				      <0x0 0x1f2e2840 0x0 0x8>;
+				      <0x0 0x1f2e2840 0x0 0x8>,
+				      <0x0 0x1f2e2aa0 0x0 0x8>,
+				      <0x0 0x1f201400 0x0 0x200>;
 				reg-names = "gop", "sc", "clkgen", "clkgen2",
 					    "lpll", "chiptop", "dac_div",
 					    "sc_pll", "dac_pll", "hdmitx",
 					    "mvop", "ipmux", "hdmitx-hdr",
 					    "aud-mad", "aud-clk", "gop-cfd",
-					    "gop-cfd-clk", "gop-cfd-fmt";
+					    "gop-cfd-clk", "gop-cfd-fmt",
+					    "hdmitx-efuse", "clkgen1";
 				interrupts-extended = <&intc_irq0 GIC_SPI 0x14 IRQ_TYPE_LEVEL_HIGH>;
 				interrupt-names = "vsync";
 				status = "disabled";
@@ -538,29 +596,42 @@
 			};
 		};
 
-		gpu: gpu@1f360000 {
-			compatible = "arm,mali-450";
-			reg = <0x0 0x1f360000 0x0 0x20000>;
-			interrupt-parent = <&intc_irq1>;
-			interrupts = <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
-				     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "gp", "gpmmu", "pp", "pmu",
-					  "pp0", "ppmmu0", "pp1", "ppmmu1",
-					  "pp2", "ppmmu2";
-			clocks = <&gpu_pm>, <&gpu_pm>;
-			clock-names = "bus", "core";
-			operating-points-v2 = <&gpu_opp_table>;
-			power-domains = <&gpu_pm>;
-			#cooling-cells = <2>;
-			status = "disabled";
+		gpu-bus {
+			compatible = "simple-bus";
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+			/*
+			 * MStar Mali-450 G3D wrapper addresses MIU0 starting at
+			 * 0x00000000 while CPU DRAM starts at 0x20000000
+			 * (dma_addr = phys_addr - 0x20000000).
+			 */
+			dma-ranges = <0x0 0x00000000  0x0 0x20000000  0x0 0x80000000>;
+
+			gpu: gpu@1f360000 {
+				compatible = "mstar,mso9385-mali", "arm,mali-450";
+				reg = <0x0 0x1f360000 0x0 0x30000>;
+				interrupt-parent = <&intc_irq1>;
+				interrupts = <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 0x08 IRQ_TYPE_LEVEL_HIGH>;
+				interrupt-names = "gp", "gpmmu", "pp", "pmu",
+						  "pp0", "ppmmu0", "pp1", "ppmmu1",
+						  "pp2", "ppmmu2";
+				clocks = <&gpu_pm>, <&gpu_pm>;
+				clock-names = "bus", "core";
+				operating-points-v2 = <&gpu_opp_table>;
+				power-domains = <&gpu_pm>;
+				#cooling-cells = <2>;
+				status = "disabled";
+			};
 		};
 	};
 };
