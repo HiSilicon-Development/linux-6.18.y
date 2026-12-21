@@ -12,12 +12,15 @@ maintainers:
 
 description:
   The VPSS block converts native decoder tile surfaces into linear frames and
-  provides scaling, noise reduction and deinterlacing pipelines.
-  Hi3798CV200 and Hi3798MV310 have distinct register and node layouts.
+  provides scaling and deinterlacing, with noise reduction on Hi3798CV200.
+  Hi3798MV310 and GK6323V100C use an XDP register and node layout distinct
+  from Hi3798CV200. This binding does not require a separate IOMMU device for
+  the local VPSS address translator.
 
 properties:
   compatible:
     enum:
+      - goke,gk6323v100c-vpss
       - hisilicon,hi3798cv200-vpss
       - hisilicon,hi3798mv310-vpss
 
@@ -38,6 +41,12 @@ properties:
 
   reset-names:
     const: core
+
+  memory-region:
+    maxItems: 1
+    description: |
+      Reserved DMA pool for VPSS allocations. On GK6323V100C the pool must
+      lie within the non-secure VPSS DMA window, from 1 MiB to below 2 GiB.
 
 required:
   - compatible

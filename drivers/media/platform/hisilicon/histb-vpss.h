@@ -12,8 +12,9 @@ enum histb_vpss_input_layout {
 	HISTB_VPSS_INPUT_MV310_TILE,
 	HISTB_VPSS_INPUT_MV310_LINEAR,
 	HISTB_VPSS_INPUT_CV200_LINEAR,
-	/* GK6323 factory VPSS linear RCH/WCH path; no tile or DEI semantics. */
+	/* GK6323 factory VPSS linear & 64x16 tile RCH/WCH paths. */
 	HISTB_VPSS_INPUT_GK6323_LINEAR,
+	HISTB_VPSS_INPUT_GK6323_TILE,
 };
 
 
@@ -76,6 +77,7 @@ struct histb_vpss_frame {
 	u32 input_low_y_offset;
 	u32 input_low_c_offset;
 	u32 input_low_stride;
+	u32 output_c_offset;
 	bool input_nv21;
 	bool output_nv21;
 };
@@ -98,16 +100,16 @@ int histb_vpss_detile(struct histb_vpss *vpss,
  *
  * It consumes four consecutive display-ordered fields and emits CUR, the
  * second field of LAST/CUR/NEXT1/NEXT2, as one progressive frame.
- * Field address registers sit at 0x100..0x13c in groups of four - control,
- * Y, C, stride - with LAST at 0x110, CUR at 0x100, NEXT1 at 0x120 and NEXT2
- * at 0x130.
+ * On CV200, field registers are in groups of four (control, Y, C, stride):
+ * LAST at 0x110, CUR at 0x100, NEXT1 at 0x120 and NEXT2 at 0x130.
  *
  * A field lives in a woven frame-sized surface. The bottom field's luma
  * and chroma addresses advance by one frame pitch, matching BSP
  * VPSS_IMG_CopyAddr(); bfield_mode identifies CUR's parity. Chroma starts
  * one full woven-frame height beyond the same-parity luma address.
  *
- * The current DEI path consumes linear NV12 capture surfaces.
+ * The MV310 and GK6323 motion-adaptive paths accept only 8-bit linear woven
+ * NV12; do not set tile or ten_bit or request a different output size.
  */
 struct histb_vpss_dei_frame {
 	dma_addr_t ref_dma;	/* oldest field, for motion estimation */
@@ -123,6 +125,8 @@ struct histb_vpss_dei_frame {
 	bool top_field_first;
 	bool ten_bit;
 	bool	bottom_field;	/* true for bottom field, false for top field */
+	bool	field_bottom_valid;
+	u8	field_bottom;	/* BIT(0)=ref, BIT(1)=cur, BIT(2)=nxt1, BIT(3)=nxt2 */
 	bool tile;
 	struct histb_vpss_pq_settings pq;
 };
@@ -133,7 +137,8 @@ struct histb_vpss_dei_frame {
  * Widths above 1920 and woven-frame heights above 1088 are rejected,
  * following the BSP's progressive bypass policy in vpss_in_3798cv200.c.
  * The height member counts field lines, so its maximum is 544.
- * All DMA surfaces must fit the shared media SMMU identity window.
+ * DMA surfaces must fit DMA32 on MV310 and the shared media SMMU identity
+ * window on CV200 and GK6323.
  */
 int histb_vpss_dei(struct histb_vpss *vpss,
 		   const struct histb_vpss_dei_frame *frame,
