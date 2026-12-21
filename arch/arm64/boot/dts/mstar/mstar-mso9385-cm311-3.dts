@@ -18,6 +18,8 @@
 		serial2 = &uart2;
 		ethernet0 = &emac;
 		mmc0 = &emmc;
+		rtc0 = &rtc0;
+		rtc1 = &rtc1;
 	};
 
 	chosen {
@@ -29,17 +31,17 @@
 	 * Real CM311-3 (2 GiB single-MIU0 DRAM: 0x20000000 .. 0xa0000000):
 	 * MBoot enables MIU0 write-protection blocks over LX_MEM (0x20200000..
 	 * 0x5ad00000) and LX_MEM2 (0x60000000..0xa0000000). On boot,
-	 * mso9385-socinfo trims MIU0 protect block 0 down to 0x4d000000 to
-	 * expose the lower-1GiB media pool (0x4d000000..0x60000000, 304 MiB):
-	 * - Pool 1 (LX_MEM):   0x20200000 .. 0x4d000000 (718 MiB, protected)
-	 * - Decode/encode CMA:   0x55000000 .. 0x5b000000 (72M VDEC/NJPD + 24M VENC, reusable)
-	 * - DIP CMA pool:      0x5dc00000 .. 0x60000000 (36 MiB, reusable)
-	 * - Pool 2 (LX_MEM2):  0x60000000 .. 0xa0000000 (1024 MiB, protected)
+	 * mso9385-socinfo trims MIU0 protect block 0 down to 0x44800000 to
+	 * expose the lower-1GiB media pool (0x44800000..0x60000000, 440 MiB):
+	 * - Pool 1 (LX_MEM):     0x20200000 .. 0x44800000 (582 MiB, protected)
+	 * - Decode/image CMA:    0x50800000 .. 0x5b000000 (120M VDEC/NJPD/GE/GPD + 48M VENC, reusable)
+	 * - DIP CMA pool:        0x5dc00000 .. 0x60000000 (36 MiB, reusable)
+	 * - Pool 2 (LX_MEM2):    0x60000000 .. 0xa0000000 (1024 MiB, protected)
 	 */
 	memory@20200000 {
 		device_type = "memory";
-		reg = <0x0 0x20200000 0x0 0x2ce00000>,
-		      <0x0 0x55000000 0x0 0x06000000>,
+		reg = <0x0 0x20200000 0x0 0x24600000>,
+		      <0x0 0x50800000 0x0 0x0a800000>,
 		      <0x0 0x5dc00000 0x0 0x02400000>,
 		      <0x0 0x60000000 0x0 0x40000000>;
 	};
@@ -50,32 +52,58 @@
 		ranges;
 
 		/*
-		 * 128 MiB dedicated internal pool for VPU-R2 firmware (1M),
-		 * ShareMem/rings (1M), ES bitstream ring (6M), and uncompressed
-		 * 4K-capable DPB (120M).
+		 * 256 MiB reusable global CMA pool in LX_MEM2 for DRM/GOP
+		 * scanout buffers (3840x2160 fbdev + multi-buffered 4K Kodi
+		 * swapchains and overlays).
 		 */
-		vdec_mem: video-decoder@4d000000 {
-			reg = <0x0 0x4d000000 0x0 0x08000000>;
+		linux,cma {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x0 0x60000000 0x0 0x3f000000>;
+			alignment = <0x0 0x00400000>;
+			size = <0x0 0x10000000>;
+			reusable;
+			linux,cma-default;
+		};
+
+		/*
+		 * MBoot reports PM51_ADDR=0x2BF7D000 PM51_LEN=0x1000 inside
+		 * LX_MEM; keep Linux from allocating over this page.
+		 */
+		pm51_mem: pm51@2bf7d000 {
+			reg = <0x0 0x2bf7d000 0x0 0x1000>;
 			no-map;
 		};
 
 		/*
-		 * 72 MiB reusable CMA pool for VDEC and NJPD (4 MiB aligned).
-		 * VDEC CAPTURE needs struct pages for DMA-BUF export.
+		 * 192 MiB dedicated internal pool for VPU-R2 firmware (1M),
+		 * ShareMem/rings (2M), ES bitstream ring (6M), and uncompressed
+		 * 4K 10-bit capable DPB (183M).
 		 */
-		vdec_dma: dma-pool@55000000 {
+		vdec_mem: video-decoder@44800000 {
+			reg = <0x0 0x44800000 0x0 0x0c000000>;
+			no-map;
+		};
+
+		/*
+		 * 120 MiB reusable CMA pool shared by VDEC, NJPD, GE, and GPD
+		 * (4 MiB aligned). Avoids the old 0x5c200000..0x5da00000 gap
+		 * where hardware clients can overwrite 8 MiB fixed pools and
+		 * gives GE/GPD enough contiguous room for 1080p ABGR32 buffers.
+		 */
+		vdec_dma: dma-pool@50800000 {
 			compatible = "shared-dma-pool";
-			reg = <0x0 0x55000000 0x0 0x04800000>;
+			reg = <0x0 0x50800000 0x0 0x07800000>;
 			reusable;
 		};
 
 		/*
-		 * 24 MiB reusable CMA pool (4 MiB aligned) for MFE/MHE
-		 * hardware video encoders.
+		 * 48 MiB reusable CMA pool (4 MiB aligned) for MFE/MHE
+		 * hardware video encoders (enough for concurrent 1080p
+		 * MFE+MHE or dual 1080p MHE streams).
 		 */
-		venc_dma: dma-pool@59800000 {
+		venc_dma: dma-pool@58000000 {
 			compatible = "shared-dma-pool";
-			reg = <0x0 0x59800000 0x0 0x01800000>;
+			reg = <0x0 0x58000000 0x0 0x03000000>;
 			reusable;
 		};
 
@@ -88,19 +116,6 @@
 		 */
 		audio_dsp_mem: audio-dsp@5b158000 {
 			reg = <0x0 0x5b158000 0x0 0x01000000>;
-			no-map;
-		};
-
-		/* Image DMA uses the unprotected MIU0 gap between LX_MEM and LX_MEM2. */
-		ge_dma: dma-pool@5c200000 {
-			compatible = "shared-dma-pool";
-			reg = <0x0 0x5c200000 0x0 0x00800000>;
-			no-map;
-		};
-
-		gpd_dma: dma-pool@5d200000 {
-			compatible = "shared-dma-pool";
-			reg = <0x0 0x5d200000 0x0 0x00800000>;
 			no-map;
 		};
 
@@ -173,6 +188,14 @@
 		output-high;
 		line-name = "board-pwr-en";
 	};
+};
+
+&rtc0 {
+	status = "okay";
+};
+
+&rtc1 {
+	status = "okay";
 };
 
 &uart0 {
@@ -249,7 +272,7 @@
 };
 
 &ge {
-	memory-region = <&ge_dma>;
+	memory-region = <&vdec_dma>;
 	status = "okay";
 };
 
@@ -260,7 +283,7 @@
 };
 
 &gpd {
-	memory-region = <&gpd_dma>;
+	memory-region = <&vdec_dma>;
 	status = "okay";
 };
 
@@ -282,4 +305,13 @@
 &mhe {
 	memory-region = <&venc_dma>;
 	status = "okay";
+};
+
+&sha {
+	/*
+	 * CRYPTO_DMA (MIU0 client 0x13) is not in MBoot's MIU0_PROT write
+	 * whitelist for general Linux RAM; place its DMA bounce buffer in the
+	 * unprotected MIU0 DMA pool so AESDMA writes succeed cleanly.
+	 */
+	memory-region = <&vdec_dma>;
 };
