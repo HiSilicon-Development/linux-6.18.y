@@ -110,18 +110,35 @@
 	status = "okay";
 };
 
+&gpio0 { status = "okay"; };
+&gpio1 { status = "okay"; };
+
 &gpio2 {
 	status = "okay";
 };
 
+&gpio3 { status = "okay"; };
+&gpio5 { status = "okay"; };
+&gpio6 { status = "okay"; };
+&gpio7 { status = "okay"; };
+&gpio8 { status = "okay"; };
+
+&i2c0 { status = "okay"; };
+&i2c1 { status = "okay"; };
+&i2c2 { status = "okay"; };
+
 &emmc {
 	bus-width = <8>;
-	max-frequency = <50000000>;
+	max-frequency = <200000000>;
 	non-removable;
 	cap-mmc-highspeed;
-	/* BSP MV310 legacy/MMC_HS: sample tap7, drive tap4. */
+	mmc-ddr-1_8v;
+	mmc-hs200-1_8v;
+	/* BSP MV310 phases: legacy/HS (315,180), DDR52 (90,90), HS200 drive 90. */
 	clk-phase-legacy = <315 180>;
 	clk-phase-mmc-hs = <315 180>;
+	clk-phase-mmc-ddr52 = <90 90>;
+	clk-phase-mmc-hs200 = <0 90>;
 	no-sd;
 	no-sdio;
 	status = "okay";
@@ -191,6 +208,10 @@
 };
 
 &png {
+	status = "okay";
+};
+
+&tde {
 	status = "okay";
 };
 

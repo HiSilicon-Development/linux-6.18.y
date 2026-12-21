@@ -79,6 +79,7 @@
 		opp-600000000 { opp-hz = /bits/ 64 <600000000>; opp-microvolt = <1250000>; };
 		opp-800000000 { opp-hz = /bits/ 64 <800000000>; opp-microvolt = <1250000>; };
 		opp-1200000000 { opp-hz = /bits/ 64 <1200000000>; opp-microvolt = <1250000>; };
+		opp-1400000000 { opp-hz = /bits/ 64 <1400000000>; opp-microvolt = <1250000>; };
 		opp-1600000000 { opp-hz = /bits/ 64 <1600000000>; opp-microvolt = <1250000>; };
 	};
 
@@ -100,12 +101,17 @@
 			thermal-sensors = <&tsensor 0>;
 			trips {
 				cpu_hot: cpu-hot {
-					temperature = <115000>;
-					hysteresis = <15000>;
+					temperature = <95000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				cpu_target: cpu-target {
+					temperature = <105000>;
+					hysteresis = <5000>;
 					type = "passive";
 				};
 				cpu-crit {
-					temperature = <125000>;
+					temperature = <120000>;
 					hysteresis = <0>;
 					type = "critical";
 				};
@@ -116,7 +122,7 @@
 					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 				map1 {
-					trip = <&cpu_hot>;
+					trip = <&cpu_target>;
 					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
@@ -174,6 +180,12 @@
 		sysctrl: syscon@f8000000 {
 			compatible = "hisilicon,hi3798mv310-sysctrl", "syscon";
 			reg = <0xf8000000 0x1000>;
+		};
+
+		rng: rng@f8005200 {
+			compatible = "hisilicon,hi3798mv310-rng";
+			reg = <0xf8005200 0x10>;
+			status = "okay";
 		};
 
 
@@ -237,9 +249,10 @@
 				     <GIC_SPI 94 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 94 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 94 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 94 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 94 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "gp", "gpmmu", "pp0", "ppmmu0",
-					  "pp1", "ppmmu1", "pp";
+					  "pp1", "ppmmu1", "pmu", "pp";
 			clocks = <&crg HI3798MV310_GPU_CLK>, <&crg HI3798MV310_GPU_CLK>;
 			clock-names = "bus", "core";
 			resets = <&crg 0xd4 4>;
@@ -272,6 +285,19 @@
 			interrupt-names = "vdh", "scd", "mmu";
 			hisilicon,crg-syscon = <&crg>;
 			hisilicon,vpss = <&vpss>;
+			status = "disabled";
+		};
+
+		tde: blitter@f8c10000 {
+			compatible = "hisilicon,hi3798mv310-tde";
+			reg = <0xf8c10000 0x10000>;
+			interrupts = <GIC_SPI 91 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&crg HI3798MV310_TDE_CORE>,
+				 <&crg HI3798MV310_TDE_SMMU>;
+			clock-names = "core", "smmu";
+			resets = <&crg 0x94 4>, <&crg 0x330 4>;
+			reset-names = "core", "smmu";
+			hisilicon,crg = <&crg>;
 			status = "disabled";
 		};
 
@@ -365,6 +391,9 @@
 			#sound-dai-cells = <0>;
 			reg = <0xf8ce0000 0x10000>, <0xf8d30000 0x1000>;
 			reg-names = "core", "phy";
+			interrupts = <GIC_SPI 88 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 147 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "aon", "cec";
 			clocks = <&crg HI3798MV310_HDMI_SSC>,
 				 <&crg HI3798MV310_HDMI_BYPASS>,
 				 <&crg HI3798MV310_HDMI_OSC>,
@@ -414,6 +443,79 @@
 			status = "disabled";
 		};
 
+		i2c0: i2c@f8b10000 {
+			compatible = "hisilicon,hi3798cv200-i2c", "hisilicon,hix5hd2-i2c";
+			reg = <0xf8b10000 0x1000>;
+			interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&crg HI3798MV310_I2C0_CLK>;
+			resets = <&crg 0x6c 5>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c1: i2c@f8b11000 {
+			compatible = "hisilicon,hi3798cv200-i2c", "hisilicon,hix5hd2-i2c";
+			reg = <0xf8b11000 0x1000>;
+			interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&crg HI3798MV310_I2C1_CLK>;
+			resets = <&crg 0x6c 9>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c2: i2c@f8b12000 {
+			compatible = "hisilicon,hi3798cv200-i2c", "hisilicon,hix5hd2-i2c";
+			reg = <0xf8b12000 0x1000>;
+			interrupts = <GIC_SPI 40 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&crg HI3798MV310_I2C2_CLK>;
+			resets = <&crg 0x6c 13>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		spi0: spi@f8b1a000 {
+			compatible = "arm,pl022", "arm,primecell";
+			arm,primecell-periphid = <0x00041022>;
+			reg = <0xf8b1a000 0x1000>;
+			interrupts = <GIC_SPI 45 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&crg HI3798MV310_SPI0_CLK>, <&crg HI3798MV310_SPI0_CLK>;
+			clock-names = "sspclk", "apb_pclk";
+			resets = <&crg 0x70 1>;
+			num-cs = <2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		gpio0: gpio@f8b20000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0xf8b20000 0x1000>;
+			interrupts = <GIC_SPI 108 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			clocks = <&xtal_clk>;
+			clock-names = "apb_pclk";
+			status = "disabled";
+		};
+
+		gpio1: gpio@f8b21000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0xf8b21000 0x1000>;
+			interrupts = <GIC_SPI 109 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			clocks = <&xtal_clk>;
+			clock-names = "apb_pclk";
+			status = "disabled";
+		};
+
 		gpio2: gpio@f8b22000 {
 			compatible = "arm,pl061", "arm,primecell";
 			reg = <0xf8b22000 0x1000>;
@@ -427,10 +529,75 @@
 			status = "disabled";
 		};
 
+		gpio3: gpio@f8b23000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0xf8b23000 0x1000>;
+			interrupts = <GIC_SPI 111 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			clocks = <&xtal_clk>;
+			clock-names = "apb_pclk";
+			status = "disabled";
+		};
+
 		gpio4: gpio@f8b24000 {
 			compatible = "arm,pl061", "arm,primecell";
 			reg = <0xf8b24000 0x1000>;
 			interrupts = <GIC_SPI 112 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			clocks = <&xtal_clk>;
+			clock-names = "apb_pclk";
+			status = "disabled";
+		};
+
+		gpio5: gpio@f8004000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0xf8004000 0x1000>;
+			interrupts = <GIC_SPI 113 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			clocks = <&xtal_clk>;
+			clock-names = "apb_pclk";
+			status = "disabled";
+		};
+
+		gpio6: gpio@f8b26000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0xf8b26000 0x1000>;
+			interrupts = <GIC_SPI 114 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			clocks = <&xtal_clk>;
+			clock-names = "apb_pclk";
+			status = "disabled";
+		};
+
+		gpio7: gpio@f8b27000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0xf8b27000 0x1000>;
+			interrupts = <GIC_SPI 115 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			clocks = <&xtal_clk>;
+			clock-names = "apb_pclk";
+			status = "disabled";
+		};
+
+		gpio8: gpio@f8b28000 {
+			compatible = "arm,pl061", "arm,primecell";
+			reg = <0xf8b28000 0x1000>;
+			interrupts = <GIC_SPI 116 IRQ_TYPE_LEVEL_HIGH>;
 			gpio-controller;
 			#gpio-cells = <2>;
 			interrupt-controller;
@@ -568,6 +735,28 @@
 			reset-names = "mac", "phy";
 			hisilicon,peri-syscon = <&peri_ctrl>;
 			status = "disabled";
+		};
+
+		spacc: crypto@f9a00000 {
+			compatible = "hisilicon,hi3798mv310-spacc";
+			reg = <0xf9a00000 0x4000>;
+			interrupts = <GIC_SPI 75 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&crg HI3798MV310_SPACC_CLK>;
+			resets = <&crg 0x3c0 4>;
+		};
+
+		demux: demux@f9c00000 {
+			compatible = "hisilicon,hi3798mv310-demux";
+			reg = <0xf9c00000 0x10000>;
+			interrupts = <GIC_SPI 82 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&crg HI3798MV310_DMX_BUS_CLK>,
+				 <&crg HI3798MV310_DMX_CLK>,
+				 <&crg HI3798MV310_DMX_27M_CLK>;
+			clock-names = "bus", "core", "ref";
+			resets = <&crg 0xfc 24>;
+			reset-names = "demux";
+			#address-cells = <1>;
+			#size-cells = <0>;
 		};
 	};
 };
