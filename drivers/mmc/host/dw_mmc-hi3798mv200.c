@@ -19,6 +19,7 @@
 #include "dw_mmc-pltfm.h"
 
 #define SDMMC_TUNING_CTRL	0x118
+#define SDMMC_TUNING_ENABLE_NEW	BIT(0)
 #define SDMMC_TUNING_FIND_EDGE	BIT(5)
 
 #define ALL_INT_CLR		0x1ffff
@@ -44,6 +45,7 @@ struct dw_mci_hi3798mv200_priv {
 	u32 sap_dll_offset;
 	struct mmc_clk_phase_map phase_map;
 	const struct dw_mci_hi3798mv200_variant *variant;
+	bool inherited_ciu;
 };
 
 static void dw_mci_hi3798mv200_set_ios_common(struct dw_mci *host,
@@ -68,8 +70,8 @@ static void dw_mci_hi3798mv200_set_ios_common(struct dw_mci *host,
 		val &= ~SDMMC_DDR_HS400;
 	mci_writel(host, DDR_REG, val);
 
-	/* GK6323 keeps the firmware's clock mux and sample/drive taps. */
-	if (priv->variant->inherited_ciu)
+	/* Legacy DTBs without sample/drive clocks keep firmware clock/taps. */
+	if (priv->inherited_ciu)
 		return;
 
 	if (clk_set_rate(host->ciu_clk, ios->clock))
@@ -114,14 +116,30 @@ static void dw_mci_hi3798mv200_set_ios(struct dw_mci *host,
 
 static inline int dw_mci_hi3798mv200_enable_tuning(struct dw_mci_slot *slot)
 {
-	struct dw_mci_hi3798mv200_priv *priv = slot->host->priv;
+	struct dw_mci *host = slot->host;
+	struct dw_mci_hi3798mv200_priv *priv = host->priv;
+	u32 val;
+	int ret;
 
-	return regmap_clear_bits(priv->crg_reg, priv->sap_dll_offset, SAP_DLL_CTRL_DLLMODE);
+	ret = regmap_clear_bits(priv->crg_reg, priv->sap_dll_offset, SAP_DLL_CTRL_DLLMODE);
+	if (ret)
+		return ret;
+
+	val = mci_readl(host, TUNING_CTRL);
+	val |= SDMMC_TUNING_ENABLE_NEW;
+	mci_writel(host, TUNING_CTRL, val);
+	return 0;
 }
 
 static inline int dw_mci_hi3798mv200_disable_tuning(struct dw_mci_slot *slot)
 {
-	struct dw_mci_hi3798mv200_priv *priv = slot->host->priv;
+	struct dw_mci *host = slot->host;
+	struct dw_mci_hi3798mv200_priv *priv = host->priv;
+	u32 val;
+
+	val = mci_readl(host, TUNING_CTRL);
+	val &= ~SDMMC_TUNING_ENABLE_NEW;
+	mci_writel(host, TUNING_CTRL, val);
 
 	return regmap_set_bits(priv->crg_reg, priv->sap_dll_offset, SAP_DLL_CTRL_DLLMODE);
 }
@@ -139,7 +157,7 @@ static int dw_mci_hi3798mv200_execute_tuning_mix_mode(struct dw_mci_slot *slot,
 	int i;
 	int ret;
 
-	if (priv->variant->inherited_ciu)
+	if (priv->inherited_ciu)
 		return -EOPNOTSUPP;
 
 	ret = dw_mci_hi3798mv200_enable_tuning(slot);
@@ -242,7 +260,9 @@ static int dw_mci_hi3798mv200_init(struct dw_mci *host)
 
 	variant = device_get_match_data(host->dev);
 	priv->variant = variant;
-	if (variant->inherited_ciu) {
+	priv->inherited_ciu = variant->inherited_ciu &&
+		of_property_match_string(np, "clock-names", "ciu-sample") < 0;
+	if (priv->inherited_ciu) {
 		host->priv = priv;
 		return 0;
 	}
