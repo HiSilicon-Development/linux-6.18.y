@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Hi3798CV200 resident-monitor suspend and IR-only soft-off (CVPM ABI 2). */
+/* Hi3798CV200 resident-monitor suspend and IR-only soft-off (CVPM ABI 2/3). */
 #include <linux/arm-smccc.h>
 #include <linux/cpu.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/init.h>
+#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/psci.h>
 #include <linux/reboot.h>
 #include <linux/slab.h>
@@ -38,7 +40,8 @@
 
 #define CVPM_FID		0xc2003798
 #define CVPM_MAGIC		0x4356504d
-#define CVPM_ABI		2
+#define CVPM_ABI_V2		2
+#define CVPM_ABI_V3		3
 #define CVPM_QUERY		0
 #define CVPM_CONFIG		1
 #define CVPM_ENTER		2
@@ -47,10 +50,29 @@
 #define CVPM_CONFIG_POWEROFF	5
 #define CVPM_WAKE_IR		BIT(0)
 #define CVPM_WAKE_TIMEOUT	BIT(1)
-#define CVPM_WAKE_MASK		(CVPM_WAKE_IR | CVPM_WAKE_TIMEOUT)
 #define CVPM_SYSTEM_OFF		BIT(2)
-#define CVPM_CAPS		(CVPM_WAKE_MASK | CVPM_SYSTEM_OFF)
+#define CVPM_WAKE_ETH		BIT(3)
+#define CVPM_WAKE_CEC		BIT(4)
+#define CVPM_WAKE_MASK_V2	(CVPM_WAKE_IR | CVPM_WAKE_TIMEOUT)
+#define CVPM_WAKE_MASK_V3	(CVPM_WAKE_MASK_V2 | CVPM_WAKE_ETH | CVPM_WAKE_CEC)
+#define CVPM_CAPS_V2		(CVPM_WAKE_MASK_V2 | CVPM_SYSTEM_OFF)
+#define CVPM_CAPS_V3		(CVPM_WAKE_MASK_V3 | CVPM_SYSTEM_OFF)
+#define CVPM_C51_ID		0x1ae4b668
 #define CVPM_TIMEOUT_DISABLED	U32_MAX
+
+/*
+ * Hi3798CV200 GMAC0 PMT (Wake-on-LAN) register at 0xf9840a00, matching
+ * SPC061 higmac/pm.c and C51 intr_process() (clears 0xf9840a00 with 0x60).
+ */
+#define CV200_GMAC0_PMT_PHYS	0xf9840a00UL
+#define CV200_GMAC_PMT_PWR_DOWN		BIT(0)
+#define CV200_GMAC_PMT_MAGIC_PKT_EN	BIT(1)
+#define CV200_GMAC_PMT_IRQ_EN		BIT(3)
+#define CV200_GMAC_PMT_IRQ_CLR		(BIT(5) | BIT(6))
+
+static const char * const cvpm_wake_causes[] = {
+	"ir", "key", "timeout", "ethernet", "usb", "gpio", "cec",
+};
 
 struct cvpm_config {
 	u32 mask;
@@ -78,6 +100,10 @@ struct cvpm {
 	/* All state shared with sysfs is protected, including noirq updates. */
 	spinlock_t lock;
 	struct device *dev;
+	void __iomem *gmac_pmt;
+	u32 saved_gmac_pmt;
+	bool gmac_pmt_armed;
+	u32 abi;
 	u32 caps;
 	struct cvpm_config config;
 	struct cvpm_stats stats;
@@ -677,6 +703,28 @@ static int cvpm_status(unsigned long status)
 	return -EPROTO;
 }
 
+static int cvpm_arm(const struct cvpm_config *config, bool poweroff)
+{
+	struct arm_smccc_1_2_regs res;
+	u32 mask = poweroff ? CVPM_WAKE_IR : config->mask;
+	int error;
+
+	cvpm_call(poweroff ? CVPM_CONFIG_POWEROFF : CVPM_CONFIG,
+		  config->ir_low, config->ir_high,
+		  mask & CVPM_WAKE_TIMEOUT ? config->timeout :
+		  CVPM_TIMEOUT_DISABLED, mask, &res);
+	error = cvpm_status(res.a0);
+	if (error)
+		return error;
+
+	/* This is an ABI acknowledgement, not a substitute for image pinning. */
+	if (res.a1 != CVPM_C51_ID || res.a2 || res.a3 || res.a4) {
+		dev_err(cv200_pm.dev, "unexpected C51 configuration acknowledgement\n");
+		return -EPROTO;
+	}
+	return 0;
+}
+
 static void cvpm_error(int error)
 {
 	unsigned long flags;
@@ -689,10 +737,44 @@ static void cvpm_error(int error)
 	spin_unlock_irqrestore(&cv200_pm.lock, flags);
 }
 
+static void cvpm_gmac_pmt_arm(bool enable)
+{
+	u32 val;
+
+	if (!cv200_pm.gmac_pmt)
+		return;
+
+	if (enable) {
+		if (cv200_pm.gmac_pmt_armed)
+			return;
+		cv200_pm.saved_gmac_pmt = readl(cv200_pm.gmac_pmt);
+		/*
+		 * SPC061 higmac/pm.c sequence: select Magic Packet wake,
+		 * clear stale PMT status bits, enable PMT IRQ to C51 INT2[4],
+		 * and put GMAC RX into PMT power-down match mode.
+		 */
+		val = CV200_GMAC_PMT_MAGIC_PKT_EN | CV200_GMAC_PMT_IRQ_CLR;
+		writel(val, cv200_pm.gmac_pmt);
+		val |= CV200_GMAC_PMT_PWR_DOWN | CV200_GMAC_PMT_IRQ_EN;
+		writel(val, cv200_pm.gmac_pmt);
+		cv200_pm.gmac_pmt_armed = true;
+	} else if (cv200_pm.gmac_pmt_armed) {
+		val = readl(cv200_pm.gmac_pmt);
+		val &= ~(CV200_GMAC_PMT_PWR_DOWN | CV200_GMAC_PMT_IRQ_EN);
+		val |= CV200_GMAC_PMT_IRQ_CLR;
+		writel(val, cv200_pm.gmac_pmt);
+		writel(cv200_pm.saved_gmac_pmt & ~CV200_GMAC_PMT_PWR_DOWN,
+		       cv200_pm.gmac_pmt);
+		cv200_pm.gmac_pmt_armed = false;
+	}
+}
+
 static int cvpm_validate(const struct cvpm_config *config, u32 caps)
 {
-	if (!config->mask || config->mask & ~CVPM_WAKE_MASK ||
-	    config->mask & ~caps)
+	u32 wake_caps = caps & CVPM_WAKE_MASK_V3;
+
+	if (!config->mask || (config->mask & ~CVPM_WAKE_MASK_V3) ||
+	    (config->mask & ~wake_caps))
 		return -EINVAL;
 	if (config->mask & CVPM_WAKE_TIMEOUT) {
 		if (!config->timeout || config->timeout == CVPM_TIMEOUT_DISABLED)
@@ -716,6 +798,7 @@ static int cvpm_cancel_prepared(void)
 	if (!prepared)
 		return 0;
 
+	cvpm_gmac_pmt_arm(false);
 	cvpm_call(CVPM_CANCEL, 0, 0, 0, 0, &res);
 	error = cvpm_status(res.a0);
 	spin_lock_irqsave(&cv200_pm.lock, flags);
@@ -765,7 +848,6 @@ static int cvpm_begin(suspend_state_t state)
 
 static int cvpm_prepare(void)
 {
-	struct arm_smccc_1_2_regs res;
 	struct cvpm_config config;
 	unsigned long flags;
 	int error;
@@ -780,10 +862,9 @@ static int cvpm_prepare(void)
 	/* Even a partially failed CONFIG must be cancelled on the unwind. */
 	cv200_pm.prepared = true;
 	spin_unlock_irqrestore(&cv200_pm.lock, flags);
-	cvpm_call(CVPM_CONFIG, config.ir_low, config.ir_high,
-		  config.mask & CVPM_WAKE_TIMEOUT ? config.timeout :
-		  CVPM_TIMEOUT_DISABLED, config.mask, &res);
-	error = cvpm_status(res.a0);
+	error = cvpm_arm(&config, false);
+	if (!error && (config.mask & CVPM_WAKE_ETH))
+		cvpm_gmac_pmt_arm(true);
 	cvpm_error(error);
 	return error;
 }
@@ -806,8 +887,9 @@ static int cvpm_read_wake(void)
 	/* Exactly one read per actual resume, before CANCEL or another CONFIG. */
 	cvpm_call(CVPM_LAST_WAKE, 0, 0, 0, 0, &res);
 	error = cvpm_status(res.a0);
-	if (!error && (res.a1 > 5 || res.a2 > U32_MAX ||
-		       res.a3 > U32_MAX || res.a4 > U32_MAX))
+	if (!error && (res.a1 >= ARRAY_SIZE(cvpm_wake_causes) ||
+		       res.a2 > U32_MAX || res.a3 > U32_MAX ||
+		       res.a4 > U32_MAX))
 		error = -EPROTO;
 	spin_lock_irqsave(&cv200_pm.lock, flags);
 	cv200_pm.stats.wake_error = error;
@@ -929,7 +1011,6 @@ static struct notifier_block cvpm_suspend_blocker = {
 
 static int cvpm_poweroff_prepare(struct sys_off_data *data)
 {
-	struct arm_smccc_1_2_regs res;
 	struct cvpm_config config;
 	unsigned long flags;
 	int error;
@@ -954,11 +1035,8 @@ static int cvpm_poweroff_prepare(struct sys_off_data *data)
 	spin_unlock_irqrestore(&cv200_pm.lock, flags);
 
 	/* Only this transition loads/verifies C51; probe performs QUERY only. */
-	if (!error) {
-		cvpm_call(CVPM_CONFIG_POWEROFF, config.ir_low, config.ir_high,
-			  CVPM_TIMEOUT_DISABLED, CVPM_WAKE_IR, &res);
-		error = cvpm_status(res.a0);
-	}
+	if (!error)
+		error = cvpm_arm(&config, true);
 	spin_lock_irqsave(&cv200_pm.lock, flags);
 	cv200_pm.off_error = error;
 	cv200_pm.off_prepared = !error;
@@ -1060,12 +1138,114 @@ free_args:
 }
 static DEVICE_ATTR(wakeup_config, 0600, wakeup_config_show, wakeup_config_store);
 
+static ssize_t wakeup_eth_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	bool enabled, supported;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cv200_pm.lock, flags);
+	enabled = !!(cv200_pm.config.mask & CVPM_WAKE_ETH);
+	supported = !!(cv200_pm.caps & CVPM_WAKE_ETH);
+	spin_unlock_irqrestore(&cv200_pm.lock, flags);
+	return sysfs_emit(buf, "%s (magic_pkt=%u fw_supported=%u)\n",
+			  enabled ? "enabled" : "disabled",
+			  enabled, supported);
+}
+
+static ssize_t wakeup_eth_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct cvpm_config config;
+	unsigned long flags;
+	bool enable;
+	int error;
+
+	if (sysfs_streq(buf, "magic") || sysfs_streq(buf, "on"))
+		enable = true;
+	else if (sysfs_streq(buf, "off"))
+		enable = false;
+	else if (kstrtobool(buf, &enable))
+		return -EINVAL;
+
+	if (enable && !(cv200_pm.caps & CVPM_WAKE_ETH))
+		return -EOPNOTSUPP;
+
+	spin_lock_irqsave(&cv200_pm.lock, flags);
+	if (cv200_pm.active || cv200_pm.prepared || cv200_pm.poweroff) {
+		error = -EBUSY;
+		goto unlock;
+	}
+	config = cv200_pm.config;
+	if (enable)
+		config.mask |= CVPM_WAKE_ETH;
+	else
+		config.mask &= ~CVPM_WAKE_ETH;
+	error = cvpm_validate(&config, cv200_pm.caps);
+	if (!error)
+		cv200_pm.config = config;
+unlock:
+	spin_unlock_irqrestore(&cv200_pm.lock, flags);
+	return error ? error : count;
+}
+static DEVICE_ATTR(wakeup_eth, 0600, wakeup_eth_show, wakeup_eth_store);
+
+static ssize_t wakeup_cec_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	bool enabled, supported;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cv200_pm.lock, flags);
+	enabled = !!(cv200_pm.config.mask & CVPM_WAKE_CEC);
+	supported = !!(cv200_pm.caps & CVPM_WAKE_CEC);
+	spin_unlock_irqrestore(&cv200_pm.lock, flags);
+	return sysfs_emit(buf, "%s (fw_supported=%u)\n",
+			  enabled ? "enabled" : "disabled", supported);
+}
+
+static ssize_t wakeup_cec_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct cvpm_config config;
+	unsigned long flags;
+	bool enable;
+	int error;
+
+	if (sysfs_streq(buf, "on"))
+		enable = true;
+	else if (sysfs_streq(buf, "off"))
+		enable = false;
+	else if (kstrtobool(buf, &enable))
+		return -EINVAL;
+
+	if (enable && !(cv200_pm.caps & CVPM_WAKE_CEC))
+		return -EOPNOTSUPP;
+
+	spin_lock_irqsave(&cv200_pm.lock, flags);
+	if (cv200_pm.active || cv200_pm.prepared || cv200_pm.poweroff) {
+		error = -EBUSY;
+		goto unlock;
+	}
+	config = cv200_pm.config;
+	if (enable)
+		config.mask |= CVPM_WAKE_CEC;
+	else
+		config.mask &= ~CVPM_WAKE_CEC;
+	error = cvpm_validate(&config, cv200_pm.caps);
+	if (!error)
+		cv200_pm.config = config;
+unlock:
+	spin_unlock_irqrestore(&cv200_pm.lock, flags);
+	return error ? error : count;
+}
+static DEVICE_ATTR(wakeup_cec, 0600, wakeup_cec_show, wakeup_cec_store);
+
 static ssize_t last_wake_show(struct device *dev,
 			     struct device_attribute *attr, char *buf)
 {
-	static const char * const causes[] = {
-		"ir", "key", "timeout", "ethernet", "usb", "gpio",
-	};
 	struct cvpm_stats stats;
 	unsigned long flags;
 
@@ -1075,8 +1255,8 @@ static ssize_t last_wake_show(struct device *dev,
 	if (!stats.wake_valid)
 		return sysfs_emit(buf, "unavailable error=%d\n", stats.wake_error);
 	return sysfs_emit(buf, "cause=%u (%s) seconds=%u ir_low=0x%08x ir_high=0x%08x\n",
-			  stats.cause, causes[stats.cause], stats.seconds,
-			  stats.ir_low, stats.ir_high);
+			  stats.cause, cvpm_wake_causes[stats.cause],
+			  stats.seconds, stats.ir_low, stats.ir_high);
 }
 static DEVICE_ATTR(last_wake, 0400, last_wake_show, NULL);
 
@@ -1107,13 +1287,15 @@ static DEVICE_ATTR(stats, 0400, stats_show, NULL);
 static ssize_t firmware_show(struct device *dev, struct device_attribute *attr,
 			     char *buf)
 {
-	return sysfs_emit(buf, "abi=%u capabilities=0x%x\n", CVPM_ABI,
+	return sysfs_emit(buf, "abi=%u capabilities=0x%x\n", cv200_pm.abi,
 			  cv200_pm.caps);
 }
 static DEVICE_ATTR(firmware, 0400, firmware_show, NULL);
 
 static struct attribute *cvpm_attrs[] = {
 	&dev_attr_wakeup_config.attr,
+	&dev_attr_wakeup_eth.attr,
+	&dev_attr_wakeup_cec.attr,
 	&dev_attr_last_wake.attr,
 	&dev_attr_stats.attr,
 	&dev_attr_firmware.attr,
@@ -1155,12 +1337,28 @@ static int cvpm_probe(struct platform_device *pdev)
 		goto unlock;
 	}
 	cvpm_call(CVPM_QUERY, 0, 0, 0, 0, &res);
-	if (res.a0 != CVPM_MAGIC || res.a1 != CVPM_ABI ||
-	    res.a2 != CVPM_CAPS || res.a3 || res.a4) {
-		error = dev_err_probe(dev, -EOPNOTSUPP, "CVPM ABI 2 IR/timer/SYSTEM_OFF monitor unavailable\n");
+	if (res.a0 != CVPM_MAGIC || res.a3 || res.a4 ||
+	    !((res.a1 == CVPM_ABI_V2 && res.a2 == CVPM_CAPS_V2) ||
+	      (res.a1 == CVPM_ABI_V3 &&
+	       (res.a2 & CVPM_CAPS_V2) == CVPM_CAPS_V2 &&
+	       !(res.a2 & ~CVPM_CAPS_V3)))) {
+		error = dev_err_probe(dev, -EOPNOTSUPP,
+				      "CVPM ABI 2/3 monitor unavailable\n");
 		goto unlock;
 	}
+	cv200_pm.abi = res.a1;
 	cv200_pm.caps = res.a2;
+	if (cv200_pm.caps & CVPM_WAKE_ETH) {
+		u32 pmt_phys = CV200_GMAC0_PMT_PHYS;
+
+		of_property_read_u32(dev->of_node, "hisilicon,gmac-pmt-addr",
+				     &pmt_phys);
+		cv200_pm.gmac_pmt = devm_ioremap(dev, pmt_phys, sizeof(u32));
+		if (!cv200_pm.gmac_pmt) {
+			error = -ENOMEM;
+			goto unlock;
+		}
+	}
 	/* Never displace the standard PSCI SYSTEM_SUSPEND implementation. */
 	arm_smccc_smc(PSCI_1_0_FN_PSCI_FEATURES,
 		      PSCI_1_0_FN64_SYSTEM_SUSPEND, 0, 0, 0, 0, 0, 0,
@@ -1192,6 +1390,12 @@ static int cvpm_probe(struct platform_device *pdev)
 		config.ir_high = ir[1];
 		config.mask |= CVPM_WAKE_IR;
 	}
+	if (of_property_read_bool(dev->of_node, "hisilicon,wakeup-eth") &&
+	    (cv200_pm.caps & CVPM_WAKE_ETH))
+		config.mask |= CVPM_WAKE_ETH;
+	if (of_property_read_bool(dev->of_node, "hisilicon,wakeup-cec") &&
+	    (cv200_pm.caps & CVPM_WAKE_CEC))
+		config.mask |= CVPM_WAKE_CEC;
 	error = cvpm_validate(&config, cv200_pm.caps);
 	if (error) {
 		dev_err(dev, "invalid or unsupported wake configuration: %d\n", error);
@@ -1232,11 +1436,13 @@ static int cvpm_probe(struct platform_device *pdev)
 		goto unregister_prepare;
 	/* No remove/module-exit path: global platform callbacks are permanent. */
 	get_device(dev);
+	device_init_wakeup(dev, true);
 	platform_set_drvdata(pdev, &cv200_pm);
 	cvpm_powerkey_enable();
-	dev_info(dev, "CVPM ABI 2 %s, IR-only reset-on-wake soft-off, wake mask %#x, timeout %u s (suspend only)\n",
+	dev_info(dev, "CVPM ABI %u %s, IR-only reset-on-wake soft-off, caps %#x, wake mask %#x, timeout %u s (suspend only)\n",
+		 cv200_pm.abi,
 		 suspend_disabled ? "system suspend disabled" : "deep suspend",
-		 config.mask, config.timeout);
+		 cv200_pm.caps, config.mask, config.timeout);
 	goto unlock;
 unregister_prepare:
 	unregister_sys_off_handler(prepare_handler);

@@ -22,8 +22,12 @@ description: |
   make unsupported secure firmware, OEM authority, MCU ownership or board
   wake routes available. The host rejects an absent or incompatible CVPM
   QUERY response instead of installing suspend and sys-off handlers.
-  ABI 2 requires IR, timer and SYSTEM_OFF capabilities (0x7). Probe only
-  discovers the monitor; C51 is not loaded or started until a transition.
+  ABI 2 requires IR, timer and SYSTEM_OFF capabilities (0x7). HDMI-CEC
+  and Wake-on-LAN cannot be selected through this interface. A reported
+  Ethernet wake interrupt is not an indication of Magic Packet support.
+  Probe only discovers the monitor; C51 is not loaded or started until
+  a transition. Both suspend and soft-off require the monitor to
+  acknowledge arming the expected C51 image before Linux requests entry.
   Shutdown uses an explicitly configured IR key and requests IR-only wake
   with timeout=0xffffffff; it never inherits the configured suspend timeout
   or changes timed suspend behavior. BSP C51 firmware implements this as a
