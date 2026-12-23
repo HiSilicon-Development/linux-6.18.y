@@ -521,6 +521,8 @@ static void dip_try_format(struct v4l2_pix_format *p, bool capture)
 	bool alternate = !capture && (f->fourcc == V4L2_PIX_FMT_YUYV ||
 				      f->fourcc == V4L2_PIX_FMT_NV12_16L32) &&
 			 p->field == V4L2_FIELD_ALTERNATE;
+	bool interlaced = !capture && f->fourcc == V4L2_PIX_FMT_YUYV &&
+			  p->field == V4L2_FIELD_INTERLACED;
 
 	if (!capture && f->capture_only) {
 		p->pixelformat = V4L2_PIX_FMT_YUYV;
@@ -534,6 +536,10 @@ static void dip_try_format(struct v4l2_pix_format *p, bool capture)
 		p->height = round_down(clamp_t(u32, p->height, max(16U, height_align),
 					      DIP_DI_MAX_HEIGHT / 2), max(2U, height_align));
 		p->field = V4L2_FIELD_ALTERNATE;
+	} else if (interlaced) {
+		p->width = DIP_DI_WIDTH;
+		p->height = round_down(clamp_t(u32, p->height, 32U, DIP_DI_MAX_HEIGHT), 4);
+		p->field = V4L2_FIELD_INTERLACED;
 	} else {
 		p->width = round_down(clamp_t(u32, p->width, f->min_width, max_width),
 				      DIP_BURST);
@@ -559,11 +565,19 @@ static void dip_try_format(struct v4l2_pix_format *p, bool capture)
 
 static bool dip_dma_span(const struct dip_dev *dip, dma_addr_t addr, size_t len)
 {
-	/* Keep device DMA, including imported buffers, in the board's DIP pool. */
+	/* Keep device write DMA in the board's unprotected DIP pool. */
 	if (!IS_ALIGNED(addr, DIP_BURST) || addr < dip->pool_base)
 		return false;
 	addr -= dip->pool_base;
 	return addr < dip->pool_size && len <= dip->pool_size - addr;
+}
+
+static bool dip_read_dma_span(const struct dip_dev *dip, dma_addr_t addr, size_t len)
+{
+	/* DIPR is read-only and may import zero-copy MIU0 DMABUFs (e.g. vdec_dma). */
+	if (!IS_ALIGNED(addr, DIP_BURST) || addr >= SZ_2G)
+		return false;
+	return len <= SZ_2G - addr;
 }
 
 static void dip_ack(struct dip_dev *dip, unsigned int reg, u8 status)
@@ -950,15 +964,16 @@ static u32 dip_di_prime_addr(const struct dip_di_state *di, unsigned int slot)
 }
 
 static void dip_di_program_io(struct dip_dev *dip, bool prime, enum dip_di_mode mode,
-			      u16 frame_h, bool bottom, bool tiled, dma_addr_t src_dma,
-			      dma_addr_t dst_dma)
+			      u16 frame_h, bool bottom, bool tiled, bool interlaced,
+			      dma_addr_t src_dma, dma_addr_t dst_dma)
 {
 	struct dip_di_state *di = &dip->di;
 	u16 w = prime ? DIP_DI_PRIME_PITCH : DIP_DI_WIDTH;
 	u16 wh = prime ? DIP_DI_PRIME_H : frame_h;
 	u16 rh = !prime && mode == DIP_DI_FIELDS ? wh / 2 : wh;
 	u16 parity = !prime && bottom ? BIT(7) : 0;
-	u32 src = prime ? dip_di_prime_addr(di, 0) : src_dma;
+	u32 src = prime ? dip_di_prime_addr(di, 0) :
+		  (u32)src_dma + (interlaced && bottom ? (u32)w * 2 : 0);
 	u32 dst = prime ? dip_di_prime_addr(di, 2) : dst_dma;
 	u32 r_uv = prime ? dip_di_prime_addr(di, 1) : src + (tiled ? (u32)w * rh : 0);
 	u32 w_uv = prime ? dip_di_prime_addr(di, 3) : dst;
@@ -1007,7 +1022,7 @@ static void dip_di_program_io(struct dip_dev *dip, bool prime, enum dip_di_mode 
 	dip_write32(dip, DIP_DI_ALT_UV, r_uv / DIP_BURST);
 	dip_write(dip, DIPR_WIDTH, w);
 	dip_write(dip, DIPR_HEIGHT, rh);
-	dip_write(dip, DIPR_PITCH, w);
+	dip_write(dip, DIPR_PITCH, (!prime && interlaced) ? w * 2 : w);
 	dip_update(dip, DIPR_FORMAT, GENMASK(7, 5), BIT(5) | (prime || tiled ? 0xc0 : 0));
 	dip_update(dip, DIPR_TRIGGER, BIT(7) | BIT(6) | BIT(3),
 		   parity | (prime || tiled ? BIT(3) : 0));
@@ -1123,7 +1138,7 @@ static int dip_di_prime(struct dip_dev *dip, enum dip_di_mode mode)
 	unsigned int i;
 	int ret;
 
-	dip_di_program_io(dip, true, mode, DIP_DI_PRIME_H, false, false, 0, 0);
+	dip_di_program_io(dip, true, mode, DIP_DI_PRIME_H, false, false, false, 0, 0);
 	dip_di_film(di, false);
 	dip_di_xc_update(di, XC_DI_FEATURES, U16_MAX, 0x00ff);
 	dip_di_xc_update(di, XC_DI_FILTER, U16_MAX, 0x000f);
@@ -1319,7 +1334,8 @@ static int dip_di_run_locked(struct dip_ctx *ctx, dma_addr_t src_dma, dma_addr_t
 {
 	struct dip_dev *dip = ctx->dip;
 	struct dip_di_state *di = &dip->di;
-	enum dip_di_mode mode = ctx->out.field == V4L2_FIELD_ALTERNATE ?
+	enum dip_di_mode mode = (ctx->out.field == V4L2_FIELD_ALTERNATE ||
+				 ctx->out.field == V4L2_FIELD_INTERLACED) ?
 				DIP_DI_FIELDS : DIP_DI_MODE8;
 	bool bottom = field == V4L2_FIELD_BOTTOM;
 	int ret;
@@ -1335,7 +1351,8 @@ static int dip_di_run_locked(struct dip_ctx *ctx, dma_addr_t src_dma, dma_addr_t
 	}
 
 	dip_di_program_io(dip, false, mode, ctx->cap.height, bottom,
-			  ctx->out.pixelformat == V4L2_PIX_FMT_NV12_16L32, src_dma, dst_dma);
+			  ctx->out.pixelformat == V4L2_PIX_FMT_NV12_16L32,
+			  ctx->out.field == V4L2_FIELD_INTERLACED, src_dma, dst_dma);
 	dip_di_program_ring(di, mode, false, ctx->cap.height);
 	dip_di_xc_update(di, XC_DI_FEATURES, BIT(10), 0);
 	dip_di_xc_update(di, XC_DI_CONTROL, BIT(12), BIT(12));
@@ -1380,7 +1397,8 @@ static void dip_worker(struct work_struct *work)
 	dma_addr_t src_dma = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
 	dma_addr_t dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
 	enum vb2_buffer_state state = VB2_BUF_STATE_ERROR;
-	bool use_di = ctx->out.field == V4L2_FIELD_ALTERNATE || ctx->dnr;
+	bool use_di = ctx->out.field == V4L2_FIELD_ALTERNATE ||
+		      ctx->out.field == V4L2_FIELD_INTERLACED || ctx->dnr;
 	int ret;
 
 	if (READ_ONCE(ctx->aborting) || READ_ONCE(dip->removing) ||
@@ -1451,7 +1469,16 @@ static int dip_queue_setup(struct vb2_queue *q, unsigned int *count, unsigned in
 			   unsigned int sizes[], struct device *alloc_devs[])
 {
 	struct dip_ctx *ctx = vb2_get_drv_priv(q);
-	u32 size = dip_queue_format(ctx, q->type)->sizeimage;
+	const struct v4l2_pix_format *fmt = dip_queue_format(ctx, q->type);
+	u32 size = fmt->sizeimage;
+
+	/* Pad 16-row macroblock height on YUYV CAPTURE for zero-copy MFE import. */
+	if (!V4L2_TYPE_IS_OUTPUT(q->type) && fmt->pixelformat == V4L2_PIX_FMT_YUYV) {
+		u32 mb_size = fmt->bytesperline * ALIGN(fmt->height, 16) + DIP_BURST;
+
+		if (mb_size > size)
+			size = mb_size;
+	}
 
 	if (*planes)
 		return *planes == 1 && sizes[0] >= size ? 0 : -EINVAL;
@@ -1465,13 +1492,17 @@ static int dip_buf_prepare(struct vb2_buffer *buf)
 	struct dip_ctx *ctx = vb2_get_drv_priv(buf->vb2_queue);
 	u32 size = dip_queue_format(ctx, buf->type)->sizeimage;
 	dma_addr_t dma = vb2_dma_contig_plane_dma_addr(buf, 0);
+	bool valid_dma = V4L2_TYPE_IS_OUTPUT(buf->type) ?
+			 dip_read_dma_span(ctx->dip, dma, size) :
+			 dip_dma_span(ctx->dip, dma, size);
 
-	if (vb2_plane_size(buf, 0) < size || !dip_dma_span(ctx->dip, dma, size))
+	if (vb2_plane_size(buf, 0) < size || !valid_dma)
 		return -EINVAL;
 	if (V4L2_TYPE_IS_OUTPUT(buf->type)) {
 		struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(buf);
 
-		if (ctx->out.field == V4L2_FIELD_ALTERNATE) {
+		if (ctx->out.field == V4L2_FIELD_ALTERNATE ||
+		    ctx->out.field == V4L2_FIELD_INTERLACED) {
 			if (vbuf->field != V4L2_FIELD_TOP && vbuf->field != V4L2_FIELD_BOTTOM)
 				vbuf->field = V4L2_FIELD_TOP;
 		} else {
@@ -1695,7 +1726,8 @@ static int dip_streamon(struct file *file, void *fh, enum v4l2_buf_type type)
 	const struct dip_format *sf = dip_find_format(src->pixelformat);
 	const struct dip_format *df = dip_find_format(dst->pixelformat);
 	const struct v4l2_rect *crop = &ctx->crop;
-	bool fields = src->field == V4L2_FIELD_ALTERNATE;
+	bool fields = src->field == V4L2_FIELD_ALTERNATE ||
+		      src->field == V4L2_FIELD_INTERLACED;
 	unsigned int mirror = dip_mirror(ctx);
 
 	if (fields || ctx->dnr) {
@@ -1703,7 +1735,7 @@ static int dip_streamon(struct file *file, void *fh, enum v4l2_buf_type type)
 		     src->pixelformat != V4L2_PIX_FMT_NV12_16L32) ||
 		    dst->pixelformat != V4L2_PIX_FMT_YUYV ||
 		    src->width != DIP_DI_WIDTH || dst->width != DIP_DI_WIDTH ||
-		    dst->height != src->height * (fields ? 2 : 1) ||
+		    dst->height != src->height * (src->field == V4L2_FIELD_ALTERNATE ? 2 : 1) ||
 		    dst->height > DIP_DI_MAX_HEIGHT || (fields && ctx->dnr) ||
 		    !dip_full_crop(ctx) || mirror)
 			return -EINVAL;
