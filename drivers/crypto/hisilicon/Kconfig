@@ -81,3 +81,18 @@ config CRYPTO_DEV_HISI_TRNG
 	select HW_RANDOM
 	help
 	  Support for HiSilicon TRNG Driver.
+
+config CRYPTO_DEV_HISTB_SYMC_V100
+	tristate "HiSilicon Hi3798CV200 SYMC_V100 / HASH_V100 crypto accelerator"
+	depends on ARCH_HISI || COMPILE_TEST
+	depends on HAS_DMA && HAS_IOMEM && OF
+	select CRYPTO_ENGINE
+	select CRYPTO_SKCIPHER
+	select CRYPTO_HASH
+	select CRYPTO_AES
+	select CRYPTO_LIB_DES
+	select CRYPTO_SHA1
+	select CRYPTO_SHA256
+	help
+	  Hardware AES/DES/3DES and SHA-1/SHA-224/SHA-256 accelerator on
+	  HiSilicon Hi3798CV200 SoCs.
