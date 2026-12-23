@@ -237,6 +237,8 @@ static int histb_rng_probe(struct platform_device *pdev)
 static const struct of_device_id histb_rng_of_match[] = {
 	{ .compatible = "hisilicon,histb-rng", .data = &histb_rng_v100_data },
 	{ .compatible = "hisilicon,hi3798cv200-rng", .data = &histb_rng_v200_data },
+	{ .compatible = "hisilicon,hi3798mv310-rng", .data = &histb_rng_v200_data },
+	{ .compatible = "goke,gk6323v100c-rng", .data = &histb_rng_v200_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, histb_rng_of_match);
