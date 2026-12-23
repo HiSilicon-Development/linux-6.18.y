@@ -1288,6 +1288,8 @@ static const struct hisi_gate_clock hi3798cv200_gate_clks[] = {
 	/* JPEG encoder */
 	{ HISTB_JPGE_CLK, "clk_jpge", NULL,
 		0, 0x90, 0, 0, },
+	{ HISTB_TDE_CLK, "clk_tde", NULL,
+		0, 0x94, 0, 0, },
 	/* Video post-processing subsystem */
 	{ HISTB_VPSS_CLK, "clk_vpss", "vpss_mux",
 		CLK_SET_RATE_PARENT, 0xf0, 0, 0, },
@@ -1395,6 +1397,8 @@ static const struct hisi_gate_clock hi3798cv200_gate_clks[] = {
 		0, 0x34c, 12, 0 },
 	{ HISTB_VDP_HD_CLK, "clk_vdp_hd", NULL,
 		0, 0x34c, 14, 0 },
+	{ HISTB_VDP_WBC_HD_CLK, "clk_vdp_wbc_hd", NULL,
+		0, 0x34c, 8, 0 },
 	{ HISTB_VO_BP_CLK, "clk_vo_bp", NULL,
 		0, 0x34c, 0, 0 },
 	/* HDMI transmitter */
@@ -1421,6 +1425,13 @@ static const struct hisi_gate_clock hi3798cv200_gate_clks[] = {
 		0, 0xfc, 1, 0 },
 	{ HISTB_DMX_27M_CLK, "clk_dmx_27m", NULL,
 		0, 0xfc, 2, 0 },
+	/* Crypto hash and cipher SMMU */
+	{ HISTB_SHA0_CLK, "clk_sha0", NULL,
+		0, 0xc4, 0, 0 },
+	{ HISTB_SHA1_CLK, "clk_sha1", NULL,
+		0, 0xc4, 5, 0 },
+	{ HISTB_CIPHER_SMMU_CLK, "clk_cipher_smmu", NULL,
+		0, 0x378, 0, 0 },
 };
 
 static const struct hisi_divider_clock hi3798cv200_divider_clks[] = {

@@ -106,6 +106,11 @@
 #define HISTB_VDP_V1_CLK			96
 #define HISTB_PNG_CORE_CLK		97
 #define HISTB_PNG_SMMU_CLK		98
+#define HISTB_VDP_WBC_HD_CLK		99
+#define HISTB_SHA0_CLK			100
+#define HISTB_SHA1_CLK			101
+#define HISTB_CIPHER_SMMU_CLK		102
+#define HISTB_TDE_CLK			103
 
 /* clocks provided by mcu CRG */
 #define HISTB_MCE_CLK			1
