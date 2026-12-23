@@ -42,6 +42,7 @@
 #define HISTB_JPGD_REG_PICSIZE			0x0010
 #define HISTB_JPGD_REG_PICTYPE			0x0014
 #define HISTB_JPGD_REG_TIME			0x0018
+#define HISTB_JPGD_REG_ARGBOUTSTRIDE		0x001c
 #define HISTB_JPGD_REG_STADDR			0x0020
 #define HISTB_JPGD_REG_ENDADDR			0x0024
 #define HISTB_JPGD_REG_STADD			0x0028
@@ -50,6 +51,11 @@
 #define HISTB_JPGD_REG_UVSTADDR			0x0034
 #define HISTB_JPGD_REG_SCALE			0x0040
 #define HISTB_JPGD_REG_OUTTYPE			0x0044
+#define HISTB_JPGD_REG_ALPHA			0x0048
+#define HISTB_JPGD_REG_MINADDR			0x00c8
+#define HISTB_JPGD_REG_MINADDR1			0x00cc
+#define HISTB_JPGD_REG_OUTSTARTPOS		0x00d8
+#define HISTB_JPGD_REG_OUTENDPOS		0x00dc
 #define HISTB_JPGD_REG_INT			0x0100
 #define HISTB_JPGD_REG_INTMASK			0x0104
 #define HISTB_JPGD_REG_DEBUG			0x0108
@@ -98,22 +104,33 @@ struct histb_jpgd_capture {
 
 struct histb_jpgd_fmt {
 	u32 fourcc;
+	u8 bpp;
+	u16 outtype;
+	bool cv200_only;
 };
 
 /* Native SP is Cr,Cb: BSP jpeg_hdec_debug.c extracts U from odd bytes.
- * OUTTYPE bit 2 downsamples color inputs to 4:2:0; no packed YUYV mode.
+ * OUTTYPE bit 2 downsamples color inputs to 4:2:0; CV200 also supports
+ * HARDDEC2ARGB direct RGB output at 1:1 scale via a 2-line scratch buffer.
  */
 static const struct histb_jpgd_fmt histb_jpgd_formats[] = {
 	{ .fourcc = V4L2_PIX_FMT_NV21 },
 	{ .fourcc = V4L2_PIX_FMT_NV61 },
 	{ .fourcc = V4L2_PIX_FMT_GREY },
+	{ .fourcc = V4L2_PIX_FMT_ABGR32, .bpp = 4, .outtype = 0x000, .cv200_only = true },
+	{ .fourcc = V4L2_PIX_FMT_RGBA32, .bpp = 4, .outtype = 0x100, .cv200_only = true },
+	{ .fourcc = V4L2_PIX_FMT_RGB565, .bpp = 2, .outtype = 0x400, .cv200_only = true },
+	{ .fourcc = V4L2_PIX_FMT_RGB24,  .bpp = 3, .outtype = 0x700, .cv200_only = true },
+	{ .fourcc = V4L2_PIX_FMT_BGR24,  .bpp = 3, .outtype = 0x600, .cv200_only = true },
 };
 
-static const struct histb_jpgd_fmt *histb_jpgd_find_format(u32 fourcc)
+static const struct histb_jpgd_fmt *histb_jpgd_find_format(u32 fourcc, bool cv200)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(histb_jpgd_formats); i++) {
+		if (histb_jpgd_formats[i].cv200_only && !cv200)
+			continue;
 		if (histb_jpgd_formats[i].fourcc == fourcc)
 			return &histb_jpgd_formats[i];
 	}
@@ -148,6 +165,9 @@ struct histb_jpgd_dev {
 	void *stream;
 	dma_addr_t stream_dma;
 	size_t stream_size;
+	void *argb_linebuf;
+	dma_addr_t argb_linebuf_dma;
+	size_t argb_linebuf_size;
 	struct dma_buf *active_capture;
 	struct workqueue_struct *workqueue;
 
@@ -445,6 +465,34 @@ static int histb_jpgd_hold_gk_capture(struct histb_jpgd_dev *jpgd,
 	return 0;
 }
 
+static int histb_jpgd_ensure_argb_buf(struct histb_jpgd_dev *jpgd, u32 mcu_width)
+{
+	size_t need = (size_t)mcu_width * 256;
+	dma_addr_t dma;
+	void *cpu;
+	size_t size;
+
+	if (!need)
+		return -EINVAL;
+	if (need <= jpgd->argb_linebuf_size)
+		return 0;
+	size = PAGE_ALIGN(need);
+	cpu = dma_alloc_coherent(jpgd->dev, size, &dma, GFP_KERNEL);
+	if (!cpu)
+		return -ENOMEM;
+	if (!dma || !IS_ALIGNED(dma, 64) || dma > U32_MAX || size - 1 > U32_MAX - dma) {
+		dma_free_coherent(jpgd->dev, size, cpu, dma);
+		return -ERANGE;
+	}
+	if (jpgd->argb_linebuf)
+		dma_free_coherent(jpgd->dev, jpgd->argb_linebuf_size,
+				  jpgd->argb_linebuf, jpgd->argb_linebuf_dma);
+	jpgd->argb_linebuf = cpu;
+	jpgd->argb_linebuf_dma = dma;
+	jpgd->argb_linebuf_size = size;
+	return 0;
+}
+
 static void histb_jpgd_device_run(void *priv)
 {
 	struct histb_jpgd_ctx *ctx = priv;
@@ -452,9 +500,12 @@ static void histb_jpgd_device_run(void *priv)
 	struct vb2_v4l2_buffer *src, *dst;
 	struct histb_jpgd_buffer *buffer;
 	struct histb_jpgd_image *img;
+	const struct histb_jpgd_fmt *fmt;
 	dma_addr_t src_dma, dst_dma, ring_start, ring_end, stream_end;
 	u32 stride = ctx->dst.pix.bytesperline;
 	u32 y_size = stride * ALIGN(ctx->dst.pix.height, 16);
+	u32 scale_factor = 0;
+	bool is_rgb;
 
 	mutex_lock(&jpgd->launch_lock);
 	if (jpgd->removing || !jpgd->clock_enabled || ctx->aborting)
@@ -463,13 +514,44 @@ static void histb_jpgd_device_run(void *priv)
 	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 	buffer = container_of(src, struct histb_jpgd_buffer, m2m.vb);
 	img = &buffer->image;
-	if (buffer->parse_error ||
-	    ctx->dst.pix.width != (ctx->dst.pix.pixelformat == V4L2_PIX_FMT_GREY ?
-				   img->width : ALIGN(img->width, 2)) ||
-	    ctx->dst.pix.height != ALIGN(img->height, 16) ||
-	    ((ctx->dst.pix.pixelformat == V4L2_PIX_FMT_GREY) != !img->picture_type) ||
-	    (ctx->dst.pix.pixelformat == V4L2_PIX_FMT_NV61 && img->picture_type != 4))
+	fmt = histb_jpgd_find_format(ctx->dst.pix.pixelformat,
+				     jpgd->extended_sequential);
+	is_rgb = fmt->bpp != 0;
+	if (buffer->parse_error)
 		goto error;
+	if (is_rgb) {
+		/* HARDDEC2ARGB requires the unscaled IDCT output. */
+		if (!jpgd->extended_sequential || !img->picture_type ||
+		    ctx->dst.pix.width != img->width ||
+		    ctx->dst.pix.height != img->height)
+			goto error;
+		if (histb_jpgd_ensure_argb_buf(jpgd, img->mcu_size & 0xffff))
+			goto error;
+	} else {
+		unsigned int sf;
+		bool matched = false;
+
+		if (((ctx->dst.pix.pixelformat == V4L2_PIX_FMT_GREY) != !img->picture_type) ||
+		    (ctx->dst.pix.pixelformat == V4L2_PIX_FMT_NV61 && img->picture_type != 4))
+			goto error;
+		for (sf = 0; sf < 4; sf++) {
+			u32 sw = DIV_ROUND_UP(img->width, 1U << sf);
+			u32 sh = DIV_ROUND_UP(img->height, 1U << sf);
+			u32 ew = ctx->dst.pix.pixelformat == V4L2_PIX_FMT_GREY ?
+				 sw : ALIGN(sw, 2);
+
+			if (ctx->dst.pix.width == ew &&
+			    ctx->dst.pix.height == ALIGN(sh, 16)) {
+				scale_factor = sf;
+				matched = true;
+				break;
+			}
+		}
+		/* SDK jpeg_hdec_support.c:348: 4:2:0 conversion is illegal at 1/8 scale. */
+		if (!matched || (scale_factor == 3 &&
+				 ctx->dst.pix.pixelformat == V4L2_PIX_FMT_NV21))
+			goto error;
+	}
 	src_dma = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
 	dst_dma = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
 	if (!IS_ALIGNED(dst_dma, 64) || dst_dma > U32_MAX ||
@@ -506,15 +588,32 @@ static void histb_jpgd_device_run(void *priv)
 	writel(img->sampling, jpgd->regs + HISTB_JPGD_REG_SAMPLINGFACTOR);
 	writel(img->restart_interval, jpgd->regs + HISTB_JPGD_REG_DRI);
 	writel(img->mcu_size, jpgd->regs + HISTB_JPGD_REG_PICSIZE);
-	writel((jpgd->gk6323 && !img->picture_type ? 0 : stride << 16) | stride,
-	       jpgd->regs + HISTB_JPGD_REG_STRIDE);
-	writel(lower_32_bits(dst_dma), jpgd->regs + HISTB_JPGD_REG_YSTADDR);
-	writel(lower_32_bits(img->picture_type ? dst_dma + y_size :
-			     jpgd->gk6323 ? 0 : dst_dma),
-	       jpgd->regs + HISTB_JPGD_REG_UVSTADDR);
-	writel(0x3c, jpgd->regs + HISTB_JPGD_REG_SCALE);
-	writel(ctx->dst.pix.pixelformat == V4L2_PIX_FMT_NV21 ? 4 : 0,
-	       jpgd->regs + HISTB_JPGD_REG_OUTTYPE);
+	if (is_rgb) {
+		u32 mcu_w = img->mcu_size & 0xffff;
+
+		writel(stride, jpgd->regs + HISTB_JPGD_REG_ARGBOUTSTRIDE);
+		writel(lower_32_bits(dst_dma), jpgd->regs + HISTB_JPGD_REG_YSTADDR);
+		writel(lower_32_bits(jpgd->argb_linebuf_dma),
+		       jpgd->regs + HISTB_JPGD_REG_MINADDR);
+		writel(lower_32_bits(jpgd->argb_linebuf_dma + mcu_w * 128),
+		       jpgd->regs + HISTB_JPGD_REG_MINADDR1);
+		writel(0xff, jpgd->regs + HISTB_JPGD_REG_ALPHA);
+		writel(0, jpgd->regs + HISTB_JPGD_REG_OUTSTARTPOS);
+		writel((ctx->dst.pix.width - 1) | ((ctx->dst.pix.height - 1) << 16),
+		       jpgd->regs + HISTB_JPGD_REG_OUTENDPOS);
+		writel(0x38, jpgd->regs + HISTB_JPGD_REG_SCALE);
+		writel(fmt->outtype, jpgd->regs + HISTB_JPGD_REG_OUTTYPE);
+	} else {
+		writel((jpgd->gk6323 && !img->picture_type ? 0 : stride << 16) | stride,
+		       jpgd->regs + HISTB_JPGD_REG_STRIDE);
+		writel(lower_32_bits(dst_dma), jpgd->regs + HISTB_JPGD_REG_YSTADDR);
+		writel(lower_32_bits(img->picture_type ? dst_dma + y_size :
+				     jpgd->gk6323 ? 0 : dst_dma),
+		       jpgd->regs + HISTB_JPGD_REG_UVSTADDR);
+		writel(0x3c | scale_factor, jpgd->regs + HISTB_JPGD_REG_SCALE);
+		writel(ctx->dst.pix.pixelformat == V4L2_PIX_FMT_NV21 ? 4 : 0,
+		       jpgd->regs + HISTB_JPGD_REG_OUTTYPE);
+	}
 	writel(lower_32_bits(ring_start), jpgd->regs + HISTB_JPGD_REG_STADDR);
 	writel(lower_32_bits(ring_end), jpgd->regs + HISTB_JPGD_REG_ENDADDR);
 	writel(lower_32_bits(src_dma + img->entropy_offset), jpgd->regs + HISTB_JPGD_REG_STADD);
@@ -669,6 +768,9 @@ static int histb_jpgd_querycap(struct file *file, void *priv,
 static int histb_jpgd_enum_fmt(struct file *file, void *priv,
 			       struct v4l2_fmtdesc *f)
 {
+	struct histb_jpgd_dev *jpgd = video_drvdata(file);
+	unsigned int i, idx = 0;
+
 	if (V4L2_TYPE_IS_OUTPUT(f->type)) {
 		if (f->index > 0)
 			return -EINVAL;
@@ -676,11 +778,16 @@ static int histb_jpgd_enum_fmt(struct file *file, void *priv,
 		return 0;
 	}
 
-	if (f->index >= ARRAY_SIZE(histb_jpgd_formats))
-		return -EINVAL;
-
-	f->pixelformat = histb_jpgd_formats[f->index].fourcc;
-	return 0;
+	for (i = 0; i < ARRAY_SIZE(histb_jpgd_formats); i++) {
+		if (histb_jpgd_formats[i].cv200_only && !jpgd->extended_sequential)
+			continue;
+		if (idx == f->index) {
+			f->pixelformat = histb_jpgd_formats[i].fourcc;
+			return 0;
+		}
+		idx++;
+	}
+	return -EINVAL;
 }
 
 static int histb_jpgd_g_fmt(struct file *file, void *priv,
@@ -696,7 +803,9 @@ static int histb_jpgd_g_fmt(struct file *file, void *priv,
 static int histb_jpgd_try_fmt(struct file *file, void *priv,
 			      struct v4l2_format *f)
 {
+	struct histb_jpgd_dev *jpgd = video_drvdata(file);
 	struct v4l2_pix_format *pix = &f->fmt.pix;
+	const struct histb_jpgd_fmt *fmt;
 	u32 max_dimension = V4L2_TYPE_IS_OUTPUT(f->type) ?
 		HISTB_JPGD_MAX_DIMENSION : ALIGN(HISTB_JPGD_MAX_DIMENSION, 16);
 
@@ -717,7 +826,14 @@ static int histb_jpgd_try_fmt(struct file *file, void *priv,
 		pix->sizeimage = ALIGN(pix->sizeimage, 128);
 		return 0;
 	}
-	pix->pixelformat = histb_jpgd_find_format(pix->pixelformat)->fourcc;
+	fmt = histb_jpgd_find_format(pix->pixelformat, jpgd->extended_sequential);
+	pix->pixelformat = fmt->fourcc;
+	if (fmt->bpp) {
+		pix->colorspace = V4L2_COLORSPACE_SRGB;
+		pix->bytesperline = ALIGN(pix->width * fmt->bpp, 64);
+		pix->sizeimage = pix->bytesperline * pix->height;
+		return 0;
+	}
 	if (pix->pixelformat != V4L2_PIX_FMT_GREY)
 		pix->width = ALIGN(pix->width, 2);
 	/* Expose padded coded height: chroma starts at bytesperline * height. */
@@ -1015,9 +1131,13 @@ static void histb_jpgd_device_release(struct v4l2_device *v4l2_dev)
 	if (jpgd->active_capture) {
 		/* No verified drain on this device. Quarantine both allocations. */
 		dev_err(jpgd->dev, "JPGD DMA buffers retained until reboot\n");
-	} else if (jpgd->stream) {
-		dma_free_coherent(jpgd->dev, jpgd->stream_size,
-				  jpgd->stream, jpgd->stream_dma);
+	} else {
+		if (jpgd->stream)
+			dma_free_coherent(jpgd->dev, jpgd->stream_size,
+					  jpgd->stream, jpgd->stream_dma);
+		if (jpgd->argb_linebuf)
+			dma_free_coherent(jpgd->dev, jpgd->argb_linebuf_size,
+					  jpgd->argb_linebuf, jpgd->argb_linebuf_dma);
 	}
 	put_device(jpgd->dev);
 	kfree(jpgd);
