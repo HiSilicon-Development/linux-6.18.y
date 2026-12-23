@@ -4,25 +4,34 @@
 $id: http://devicetree.org/schemas/nvmem/hisilicon,hi3798mv310-otp.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: HiSilicon Hi3798MV310 and Goke GK6323V100C calibration OTP
+title: HiSilicon Hi3798CV200, Hi3798MV310 and Goke GK6323V100C calibration OTP
 
 maintainers:
   - Wei Xu <xuwei5@hisilicon.com>
   - hiper25 <whydonit@gmail.com>
 
 description: |
-  Read-only access to the temperature calibration word at OTP address 0x258
-  and CPU voltage trim bytes at 0x44c and 0x44e. The provider serializes read
-  transactions and restores controller state. OTP programming, device
-  identifiers and key material are not exposed.
+  Read-only access to the temperature calibration word at OTP address 0x258.
+  Hi3798MV310 and GK6323V100C also expose voltage trim bytes. OTP programming,
+  device identifiers and key material are not exposed.
 
 allOf:
   - $ref: nvmem.yaml#
+  - if:
+      properties:
+        compatible:
+          const: hisilicon,hi3798cv200-otp
+    then:
+      properties:
+        cpu-1200m@44c: false
+        cpu-800m@44e: false
+        gpu@44f: false
 
 properties:
   compatible:
     enum:
       - goke,gk6323v100c-otp
+      - hisilicon,hi3798cv200-otp
       - hisilicon,hi3798mv310-otp
   reg:
     maxItems: 1
