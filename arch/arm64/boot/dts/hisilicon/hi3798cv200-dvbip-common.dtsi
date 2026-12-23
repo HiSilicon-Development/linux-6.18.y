@@ -517,6 +517,10 @@
 	status = "okay";
 };
 
+&tde {
+	status = "okay";
+};
+
 &vdec {
 	memory-region = <&vdec_pool>, <&capture_cma>;
 	memory-region-names = "reconstruction", "capture";
@@ -542,9 +546,11 @@
 		 <&crg HISTB_VO_BP_CLK>,
 		 <&crg HISTB_VDP_G1_CLK>,
 		 <&crg HISTB_VDP_G3_CLK>,
-		 <&crg HISTB_VDP_V1_CLK>;
+		 <&crg HISTB_VDP_V1_CLK>,
+		 <&crg HISTB_VDP_WBC_HD_CLK>;
 	clock-names = "bus", "hd", "config", "core", "video",
-		      "graphics", "bp", "graphics1", "graphics3", "video1";
+		      "graphics", "bp", "graphics1", "graphics3", "video1",
+		      "wbc_hd";
 	status = "okay";
 };
 

@@ -225,6 +225,17 @@ gpu: gpu@f9200000 {
 			status = "disabled";
 		};
 
+		efuse@8ab0000 {
+			compatible = "hisilicon,hi3798cv200-otp";
+			reg = <0x8ab0000 0x24>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			temperature@258 {
+				reg = <0x258 0x4>;
+			};
+		};
+
 		perictrl: peripheral-controller@8a20000 {
 			compatible = "hisilicon,hi3798cv200-perictrl", "syscon",
 				     "simple-mfd";
@@ -794,6 +805,17 @@ gpu: gpu@f9200000 {
 			status = "disabled";
 		};
 
+		tde: blitter@8c10000 {
+			compatible = "hisilicon,hi3798cv200-tde";
+			reg = <0x8c10000 0x1000>;
+			interrupts = <GIC_SPI 91 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&crg HISTB_TDE_CLK>;
+			clock-names = "core";
+			resets = <&crg 0x94 4>;
+			reset-names = "core";
+			status = "disabled";
+		};
+
 		jpgd: jpeg-decoder@8c40000 {
 			compatible = "hisilicon,hi3798cv200-jpgd";
 			reg = <0x8c40000 0x10000>;
@@ -842,9 +864,11 @@ gpu: gpu@f9200000 {
 				 <&crg HISTB_VO_BP_CLK>,
 				 <&crg HISTB_VDP_G1_CLK>,
 				 <&crg HISTB_VDP_G3_CLK>,
-				 <&crg HISTB_VDP_V1_CLK>;
+				 <&crg HISTB_VDP_V1_CLK>,
+				 <&crg HISTB_VDP_WBC_HD_CLK>;
 			clock-names = "bus", "hd", "config", "core", "video",
-				      "graphics", "bp", "graphics1", "graphics3", "video1";
+				      "graphics", "bp", "graphics1", "graphics3", "video1",
+				      "wbc_hd";
 			resets = <&crg 0xd8 30>;
 			reset-names = "vdp";
 			status = "disabled";
@@ -1036,6 +1060,23 @@ gpu: gpu@f9200000 {
 			phy-names = "inno", "combo";
 			usb2-lpm-disable;
 			status = "disabled";
+		};
+
+		symc: crypto@9a00000 {
+			compatible = "hisilicon,hi3798cv200-symc";
+			reg = <0x9a00000 0x4000>, <0x99f0000 0x1000>;
+			interrupts = <GIC_SPI 75 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&crg HISTB_CIPHER_SMMU_CLK>;
+			clock-names = "smmu";
+			resets = <&crg 0xc0 9>, <&crg 0x378 4>;
+			reset-names = "cipher", "smmu";
+		};
+
+		hash: hash@9a20000 {
+			compatible = "hisilicon,hi3798cv200-hash";
+			reg = <0x9a20000 0x1000>;
+			clocks = <&crg HISTB_SHA1_CLK>;
+			resets = <&crg 0xc4 6>;
 		};
 	};
 };
