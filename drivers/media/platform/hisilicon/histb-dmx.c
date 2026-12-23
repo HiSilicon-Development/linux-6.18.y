@@ -10,6 +10,7 @@
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/clk.h>
+#include <linux/compat.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -21,12 +22,15 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_device.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/reset.h>
+#include <linux/uaccess.h>
 #include <linux/unaligned.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 
 #include <media/dmxdev.h>
@@ -37,11 +41,19 @@
 #include <media/mxl214.h>
 
 #define HISTB_DMX_MAX_INPUTS		6
-#define HISTB_DMX_RAW_DEMUXES		7
+#define HISTB_DMX_MAX_RAM_PORTS		4
 #define HISTB_DMX_MAX_FILTERS		256
 #define HISTB_DMX_HW_CHANNELS		96
 #define HISTB_DMX_CA_SLOTS		32
 #define HISTB_DMX_CA_ALIASES		4
+#define HISTB_DMX_CA_MAX_KEY_LEN	16
+
+#define HISTB_RAM_DESC_DEPTH		128
+#define HISTB_RAM_BUF_SIZE		(512 * 1024)
+#define HISTB_RAM_MAX_CHUNK		0xf000
+#define HISTB_RAM_PORT_SOURCE_BASE	0x10
+#define HISTB_RAM_DEFAULT_RATE		0x0f
+#define HISTB_RAM_WRITE_TIMEOUT_MS	500
 
 #define HISTB_TS_PACKET_SIZE		188
 /* Generic full-multiplex mode keeps large blocks to absorb IRQ latency. */
@@ -129,18 +141,57 @@
 #define HISTB_DMX_PID_VALUE_MASK	GENMASK(12, 0)
 #define HISTB_DMX_PID_REC_OQ		GENMASK(6, 0)
 
+#define HISTB_DMX_CW_CTRL0		0x3b70
+#define HISTB_DMX_CW_CTRL1		0x3b74
+#define HISTB_DMX_CW_CTRL2		0x3b78
+#define HISTB_DMX_CW_CTRL0_ORDER	0x33333300U
+#define HISTB_DMX_CW_CTRL1_ORDER	0x33303333U
+#define HISTB_DMX_CW_CTRL2_ORDER	0x00000333U
 #define HISTB_DMX_CW_SET		0x3b80
 #define HISTB_DMX_CW_DATA		0x3b84
+#define HISTB_DMX_SEC_CW_SET		0x3e00
+#define HISTB_DMX_SEC_CW_DATA		0x3e04
+#define HISTB_DMX_CW_SECURE_FLAG	0x3e10
 #define HISTB_DMX_CA_INFO0		0x3b90
 #define HISTB_DMX_CA_ENTROPY		0x3ba8
+#define HISTB_DMX_CW_SET_DMX(id)	(0x3bc0 + (id) * 4)
+#define HISTB_DMX_CW_IV_EN		BIT(11)
 #define HISTB_DMX_CHAN_CW_TAB(id)	(0x3be0 + ((id) / 16) * 4)
 #define HISTB_DMX_CW_WORD		GENMASK(1, 0)
 #define HISTB_DMX_CW_PARITY		BIT(8)
 #define HISTB_DMX_CW_GROUP		GENMASK(13, 9)
 #define HISTB_DMX_CW_TYPE		GENMASK(23, 16)
-#define HISTB_DMX_CW_IV		BIT(24)
+#define HISTB_DMX_CW_IV			BIT(24)
 #define HISTB_DMX_CA_HARDONLY_CSA2	BIT(0)
+#define HISTB_DMX_CA_HARDONLY_SPE	BIT(1)
+#define HISTB_DMX_CA_HARDONLY_DES	BIT(2)
+#define HISTB_DMX_CA_HARDONLY_CSA3	BIT(4)
+#define HISTB_DMX_CA_HARDONLY_OTHERS	BIT(5)
+#define HISTB_DMX_CA_HARDONLY_AES_CBC	BIT(6)
+#define HISTB_DMX_CA_HARDONLY_CTR_CLR	BIT(7)
 #define HISTB_DMX_CA_DISABLE_CSA2	BIT(8)
+#define HISTB_DMX_CA_DISABLE_SPE	BIT(9)
+#define HISTB_DMX_CA_DISABLE_DES	BIT(10)
+#define HISTB_DMX_CA_DISABLE_CSA3	BIT(12)
+#define HISTB_DMX_CA_DISABLE_OTHERS	BIT(13)
+#define HISTB_DMX_CA_DISABLE_TDES	BIT(14)
+
+/* Hardware cw_type codes from HiSilicon HiPVRV200 hal_descrambler.c */
+#define HISTB_CW_TYPE_CSA2		0x00
+#define HISTB_CW_TYPE_CSA3		0x10
+#define HISTB_CW_TYPE_AES_IPTV		0x20
+#define HISTB_CW_TYPE_AES_ECB		0x21
+#define HISTB_CW_TYPE_AES_CBC		0x22
+#define HISTB_CW_TYPE_AES_CTR		0x26
+#define HISTB_CW_TYPE_DES_IPTV		0x30
+#define HISTB_CW_TYPE_DES_ECB		0x32
+#define HISTB_CW_TYPE_DES_CBC		0x33
+#define HISTB_CW_TYPE_SM4_IPTV		0x50
+#define HISTB_CW_TYPE_SM4_ECB		0x51
+#define HISTB_CW_TYPE_SM4_CBC		0x53
+#define HISTB_CW_TYPE_TDES_IPTV		0x70
+#define HISTB_CW_TYPE_TDES_ECB		0x71
+#define HISTB_CW_TYPE_TDES_CBC		0x73
 
 /* CA_SET_PID was removed from current UAPI, but OSCam still uses its ABI. */
 struct histb_ca_pid {
@@ -149,6 +200,58 @@ struct histb_ca_pid {
 };
 
 #define HISTB_CA_SET_PID	_IOW('o', 135, struct histb_ca_pid)
+
+/* Extended multi-algorithm DVB CA ioctls (distinct sizes -> no collision). */
+enum histb_ca_descr_algo {
+	HISTB_CA_ALGO_DVBCSA = 0,
+	HISTB_CA_ALGO_DES = 1,
+	HISTB_CA_ALGO_AES128 = 2,
+	HISTB_CA_ALGO_DVBCSA3 = 3,
+	HISTB_CA_ALGO_SM4 = 4,
+	HISTB_CA_ALGO_TDES = 5,
+};
+
+enum histb_ca_descr_cipher_mode {
+	HISTB_CA_MODE_ECB = 0,
+	HISTB_CA_MODE_CBC = 1,
+	HISTB_CA_MODE_CTR = 2,
+	HISTB_CA_MODE_IPTV = 3,
+	HISTB_CA_MODE_CISSA = 4,
+};
+
+enum histb_ca_descr_data_type {
+	HISTB_CA_DATA_IV = 0,
+	HISTB_CA_DATA_KEY = 1,
+};
+
+struct histb_ca_descr_mode {
+	u32 index;
+	u32 algo;
+	u32 cipher_mode;
+};
+
+struct histb_ca_descr_data {
+	u32 index;
+	u32 parity;
+	u32 data_type;
+	u32 length;
+	u8 __user *data;
+};
+
+#ifdef CONFIG_COMPAT
+struct histb_ca_descr_data32 {
+	u32 index;
+	u32 parity;
+	u32 data_type;
+	u32 length;
+	compat_uptr_t data;
+};
+
+#define HISTB_CA_SET_DESCR_DATA32 _IOW('o', 137, struct histb_ca_descr_data32)
+#endif
+
+#define HISTB_CA_SET_DESCR_MODE	_IOW('o', 136, struct histb_ca_descr_mode)
+#define HISTB_CA_SET_DESCR_DATA	_IOW('o', 137, struct histb_ca_descr_data)
 
 /* Secure (encrypted) CW descriptor for ADVCA hardware. */
 struct histb_ca_descr_enc {
@@ -192,6 +295,10 @@ struct histb_ca_sk {
 #define HISTB_PVR_INT_SCAN		0x0000
 #define HISTB_ENA_PVR_INT		0x0004
 #define HISTB_PVR_INT_DATA_AVAILABLE	BIT(8)
+#define HISTB_PVR_CLK_EN		0x0a30
+#define HISTB_PVR_CLK_CSA3_EN		BIT(0)
+#define HISTB_PVR_CLK_IP_EN(p)		BIT(3 + (p))
+#define HISTB_PVR_CLK_SM4_DIS		BIT(25)
 #define HISTB_INT_FQ_CHANNEL0		0xc028
 #define HISTB_RAW_FQ_CHANNEL0		0xc020
 #define HISTB_ENA_FQ_CHANNEL0		0xc030
@@ -199,8 +306,11 @@ struct histb_ca_sk {
 #define HISTB_RAW_OQ_DESC0		0xc040
 #define HISTB_INT_OQ_DESC0		0xc050
 #define HISTB_ENA_OQ_DESC0		0xc060
+#define HISTB_CLR_IP_SMMU0		0xcf00
 #define HISTB_CLR_OQ_SMMU0		0xcf10
+#define HISTB_ENA_IP_SMMU0		0xcf20
 #define HISTB_ENA_OQ_SMMU0		0xcf30
+#define HISTB_SMMU_GLB_BYPASS		0xcf4c
 #define HISTB_RAW_CLEAR_CHANNEL		0xc0e0
 #define HISTB_CLEAR_CHANNEL_COMMAND	0xc184
 #define HISTB_CLEAR_CHANNEL_ID		GENMASK(7, 0)
@@ -220,11 +330,44 @@ struct histb_ca_sk {
 #define HISTB_OQ_INIT_DONE		0xc164
 #define HISTB_DESC_O_IRQ_REGION0	BIT(4)
 #define HISTB_FQ_IRQ_REGION0		BIT(2)
+#define HISTB_INT_TYPE_IP(p)		BIT(20 + (p))
 #define HISTB_INT_ALL			BIT(0)
 #define HISTB_INT_TYPE_REGION0		(HISTB_FQ_IRQ_REGION0 | \
 					 HISTB_DESC_O_IRQ_REGION0)
 #define HISTB_DMX_CLR_WAIT_TIME		0xc180
 #define HISTB_DMX_CLR_WAIT_DEFAULT	0x2400
+
+/* RAM input port (IP port) registers, p = 0..3 */
+#define HISTB_IP_BP_FQ_CFG(p, off)	(0xc220 + ((p) << 5) + ((off) << 2))
+#define HISTB_IP_BP_FQ_STA(p, off)	(0xc340 + ((p) << 3) + ((off) << 2))
+#define HISTB_IP_DESC_SADDR(p)		(0xc800 + ((p) << 8))
+#define HISTB_IP_DESC_SIZE(p)		(0xc804 + ((p) << 8))
+#define HISTB_IP_DESC_PTR(p)		(0xc808 + ((p) << 8))
+#define HISTB_IP_VLDDESC_CNT(p)		(0xc80c + ((p) << 8))
+#define HISTB_IP_DESC_ADD(p)		(0xc810 + ((p) << 8))
+#define HISTB_IP_INT_CNT_CFG(p)		(0xc818 + ((p) << 8))
+#define HISTB_IP_SYNC_TH_CFG(p)		(0xc820 + ((p) << 8))
+#define HISTB_IP_TS_RATE_CFG(p)		(0xc830 + ((p) << 8))
+#define HISTB_IP_TS_OUT_STOP(p)		(0xc834 + ((p) << 8))
+#define HISTB_IP_CLRCHN_REQ(p)		(0xc840 + ((p) << 8))
+#define HISTB_IP_IRAW_INT(p)		(0xc880 + ((p) << 8))
+#define HISTB_IP_IENA_INT(p)		(0xc884 + ((p) << 8))
+#define HISTB_IP_IINT_INT(p)		(0xc888 + ((p) << 8))
+#define HISTB_IP_DBG_CNT_EN(p)		(0xc890 + ((p) << 8))
+#define HISTB_IP_DBG_OUT1(p)		(0xc898 + ((p) << 8))
+#define HISTB_IP_SYNC_LEN(p)		(0xc8c0 + ((p) << 8))
+
+#define HISTB_IP_DESC_RPTR		GENMASK(15, 0)
+#define HISTB_IP_DESC_WPTR		GENMASK(31, 16)
+#define HISTB_IP_SYNC_TH		GENMASK(2, 0)
+#define HISTB_IP_LOSS_TH		GENMASK(5, 4)
+#define HISTB_IP_SYNC_TYPE		GENMASK(9, 8)
+#define HISTB_IP_SYNC_LEN1		GENMASK(7, 0)
+#define HISTB_IP_SYNC_LEN2		GENMASK(15, 8)
+#define HISTB_IP_INT_CLEAR_DONE		BIT(2)
+#define HISTB_IP_INT_DESC_OUT		BIT(5)
+#define HISTB_IP_INT_ALL		BIT(8)
+#define HISTB_IP_INT_RAW_MASK		GENMASK(5, 0)
 
 #define HISTB_FQ_WORD0(id)		(0xd000 + (id) * 0x10)
 #define HISTB_FQ_WORD1(id)		(0xd004 + (id) * 0x10)
@@ -253,6 +396,16 @@ enum histb_ts_mode {
 	HISTB_TS_SERIAL_NOSYNC_NOVALID_MODE,
 };
 
+struct histb_dmx_soc_data {
+	unsigned int raw_dmx_cnt;
+	unsigned int tsi_port_cnt;
+	unsigned int ram_port_cnt;
+	unsigned int ca_slot_cnt;
+	bool smmu_v2;
+	bool advca_sip;
+	bool no_clear_aes_ctr;
+};
+
 struct histb_fq_desc {
 	__le32 start_addr;
 	__le32 buf_len;
@@ -263,6 +416,28 @@ struct histb_oq_desc {
 	__le32 ca_ctrl_buf_len;
 	__le32 pvr_ctrl_data_len;
 	__le32 reserved;
+};
+
+struct histb_ip_desc {
+	__le32 start_addr;
+	__le32 buf_len;
+	__le32 data_len;
+	__le32 reserved;
+};
+
+struct histb_ram_port {
+	struct mutex lock; /* Serializes RAM port DMA ring writes and teardown. */
+	wait_queue_head_t waitq;
+	struct histb_ip_desc *desc_cpu;
+	dma_addr_t desc_dma;
+	u8 *buf_cpu;
+	dma_addr_t buf_dma;
+	u32 desc_write;
+	u32 desc_read;
+	u32 buf_write;
+	u32 buf_read;
+	u32 desc_end_off[HISTB_RAM_DESC_DEPTH];
+	bool started;
 };
 
 struct histb_ts_buffer {
@@ -282,6 +457,9 @@ struct histb_dmx_channel {
 struct histb_dmx_input {
 	struct histb_dmx *dmx;
 	u32 port;
+	int ram_port; /* Dedicated HW RAM port index (0..3) or -1 if none. */
+	bool has_tsi;
+	bool mem_mode;
 	enum histb_ts_mode mode;
 	bool clock_inverted;
 	bool legacy_ts_tuning;
@@ -305,9 +483,15 @@ struct histb_dmx_input {
 	bool flush_faulted;
 	s8 ca_pid_slot[DMX_MAX_PID];
 	s8 ca_slot_hw[HISTB_DMX_CA_SLOTS];
-	u8 ca_cw[HISTB_DMX_CA_SLOTS][2][8];
+	u8 ca_algo[HISTB_DMX_CA_SLOTS];
+	u8 ca_cipher_mode[HISTB_DMX_CA_SLOTS];
+	u8 ca_cw_type[HISTB_DMX_CA_SLOTS];
+	u8 ca_tab_id[HISTB_DMX_CA_SLOTS];
+	u8 ca_cw[HISTB_DMX_CA_SLOTS][2][HISTB_DMX_CA_MAX_KEY_LEN];
 	bool ca_cw_valid[HISTB_DMX_CA_SLOTS][2];
 	bool ca_cw_encrypted[HISTB_DMX_CA_SLOTS][2];
+	u8 ca_iv[HISTB_DMX_CA_SLOTS][2][HISTB_DMX_CA_MAX_KEY_LEN];
+	bool ca_iv_valid[HISTB_DMX_CA_SLOTS][2];
 
 	struct histb_ts_buffer buffers[HISTB_TS_BLOCK_COUNT];
 	struct histb_fq_desc *fq_desc;
@@ -329,6 +513,11 @@ struct histb_dmx_input {
 	struct dmxdev dmxdev;
 	struct dmx_frontend hw_frontend;
 	struct dmx_frontend mem_frontend;
+	int (*dmx_connect_frontend)(struct dmx_demux *demux,
+				    struct dmx_frontend *frontend);
+	int (*dmx_disconnect_frontend)(struct dmx_demux *demux);
+	int (*dmx_sw_write)(struct dmx_demux *demux, const char __user *buf,
+			    size_t count);
 	struct i2c_client *frontend_client;
 	struct dvb_frontend *frontend;
 	void (*frontend_release)(struct dvb_frontend *frontend);
@@ -360,9 +549,15 @@ struct histb_dmx_input {
 	unsigned int queue_recovery_attempts;
 };
 
+static bool histb_dmx_hw_pid_filtering(const struct histb_dmx_input *input)
+{
+	return input->hardware_pid_filtering ||
+	       (input->mem_mode && input->ram_port >= 0);
+}
+
 static bool histb_dmx_select_pid(const struct histb_dmx_input *input)
 {
-	return input->hardware_pid_filtering && !input->all_pid_count &&
+	return histb_dmx_hw_pid_filtering(input) && !input->all_pid_count &&
 	       !input->software_feed_count;
 }
 
@@ -375,11 +570,13 @@ static int histb_dmx_flush_channel(struct histb_dmx *dmx,
 struct histb_dmx {
 	struct kref ref;
 	struct device *dev;
+	const struct histb_dmx_soc_data *soc;
 	struct delayed_work partial_work;
 	void __iomem *regs;
 	struct reset_control *reset;
 	struct clk_bulk_data core_clks[3];
 	struct histb_dmx_input inputs[HISTB_DMX_MAX_INPUTS];
+	struct histb_ram_port ram_ports[HISTB_DMX_MAX_RAM_PORTS];
 	unsigned int input_count;
 	int irq;
 	spinlock_t reg_lock; /* Protects shared register updates. */
@@ -390,13 +587,16 @@ struct histb_dmx {
 	pid_t ca_reject_logged;
 	bool sec_flag_logged;
 	u32 ca_info;
-	bool normal_csa2;
+	bool ca_clear_any;
+	bool cw_secure_regs;
 	u32 irq_pending;
 	u32 fq_pending;
 	u32 fq_overflow_pending;
 	u32 active_oqs;
+	u32 active_ram_ports;
 	bool irq_live;
 	bool clear_engine_faulted;
+	bool suspended;
 	bool removed; /* Admission and CA MMIO are serialized by ca_lock. */
 };
 
@@ -458,32 +658,272 @@ static unsigned int histb_dmx_channel_id(struct histb_dmx *dmx,
 	return channel - dmx->channels;
 }
 
-static void histb_dmx_write_cw_locked(struct histb_dmx *dmx,
-				      unsigned int slot, unsigned int parity,
-				      const u8 cw[8])
+/* Reversed ETSI TS 103 127 constant IV for AES-CISSA. */
+static const u8 histb_aes_cissa_iv[HISTB_DMX_CA_MAX_KEY_LEN] = {
+	0x41, 0x53, 0x53, 0x49, 0x43, 0x53, 0x45, 0x41,
+	0x54, 0x50, 0x43, 0x4d, 0x54, 0x42, 0x56, 0x44,
+};
+
+static int histb_dmx_resolve_ca_mode(u32 algo, u32 cipher_mode,
+				     u8 *cw_type, u8 *tab_id)
 {
+	switch (algo) {
+	case HISTB_CA_ALGO_DVBCSA:
+		if (cipher_mode != HISTB_CA_MODE_ECB)
+			return -EINVAL;
+		*cw_type = HISTB_CW_TYPE_CSA2;
+		*tab_id = 0;
+		return 0;
+	case HISTB_CA_ALGO_DVBCSA3:
+		if (cipher_mode != HISTB_CA_MODE_ECB)
+			return -EINVAL;
+		*cw_type = HISTB_CW_TYPE_CSA3;
+		*tab_id = 1;
+		return 0;
+	case HISTB_CA_ALGO_AES128:
+		*tab_id = 2;
+		switch (cipher_mode) {
+		case HISTB_CA_MODE_IPTV:
+			*cw_type = HISTB_CW_TYPE_AES_IPTV;
+			return 0;
+		case HISTB_CA_MODE_ECB:
+			*cw_type = HISTB_CW_TYPE_AES_ECB;
+			return 0;
+		case HISTB_CA_MODE_CBC:
+		case HISTB_CA_MODE_CISSA:
+			*cw_type = HISTB_CW_TYPE_AES_CBC;
+			return 0;
+		case HISTB_CA_MODE_CTR:
+			*cw_type = HISTB_CW_TYPE_AES_CTR;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	case HISTB_CA_ALGO_DES:
+		*tab_id = 3;
+		switch (cipher_mode) {
+		case HISTB_CA_MODE_IPTV:
+			*cw_type = HISTB_CW_TYPE_DES_IPTV;
+			return 0;
+		case HISTB_CA_MODE_ECB:
+			*cw_type = HISTB_CW_TYPE_DES_ECB;
+			return 0;
+		case HISTB_CA_MODE_CBC:
+			*cw_type = HISTB_CW_TYPE_DES_CBC;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	case HISTB_CA_ALGO_SM4:
+		*tab_id = 3;
+		switch (cipher_mode) {
+		case HISTB_CA_MODE_IPTV:
+			*cw_type = HISTB_CW_TYPE_SM4_IPTV;
+			return 0;
+		case HISTB_CA_MODE_ECB:
+			*cw_type = HISTB_CW_TYPE_SM4_ECB;
+			return 0;
+		case HISTB_CA_MODE_CBC:
+			*cw_type = HISTB_CW_TYPE_SM4_CBC;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	case HISTB_CA_ALGO_TDES:
+		*tab_id = 3;
+		switch (cipher_mode) {
+		case HISTB_CA_MODE_IPTV:
+			*cw_type = HISTB_CW_TYPE_TDES_IPTV;
+			return 0;
+		case HISTB_CA_MODE_ECB:
+			*cw_type = HISTB_CW_TYPE_TDES_ECB;
+			return 0;
+		case HISTB_CA_MODE_CBC:
+			*cw_type = HISTB_CW_TYPE_TDES_CBC;
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	default:
+		return -EINVAL;
+	}
+}
+
+static bool histb_dmx_algo_supported(const struct histb_dmx *dmx,
+				     u32 algo, u32 cipher_mode, bool encrypted)
+{
+	u32 dis_bit = 0;
+	u32 hardonly_bit = 0;
+
+	switch (algo) {
+	case HISTB_CA_ALGO_DVBCSA:
+		dis_bit = HISTB_DMX_CA_DISABLE_CSA2;
+		hardonly_bit = HISTB_DMX_CA_HARDONLY_CSA2;
+		break;
+	case HISTB_CA_ALGO_DVBCSA3:
+		dis_bit = HISTB_DMX_CA_DISABLE_CSA3;
+		hardonly_bit = HISTB_DMX_CA_HARDONLY_CSA3;
+		break;
+	case HISTB_CA_ALGO_AES128:
+		dis_bit = HISTB_DMX_CA_DISABLE_SPE;
+		if (cipher_mode == HISTB_CA_MODE_CBC ||
+		    cipher_mode == HISTB_CA_MODE_CISSA)
+			hardonly_bit = HISTB_DMX_CA_HARDONLY_AES_CBC;
+		else if (cipher_mode == HISTB_CA_MODE_CTR) {
+			if (!encrypted && dmx->soc->no_clear_aes_ctr)
+				return false;
+			hardonly_bit = HISTB_DMX_CA_HARDONLY_CTR_CLR;
+		} else
+			hardonly_bit = HISTB_DMX_CA_HARDONLY_SPE;
+		break;
+	case HISTB_CA_ALGO_DES:
+		dis_bit = HISTB_DMX_CA_DISABLE_DES;
+		hardonly_bit = HISTB_DMX_CA_HARDONLY_DES;
+		break;
+	case HISTB_CA_ALGO_SM4:
+		dis_bit = HISTB_DMX_CA_DISABLE_OTHERS;
+		hardonly_bit = HISTB_DMX_CA_HARDONLY_OTHERS;
+		break;
+	case HISTB_CA_ALGO_TDES:
+		dis_bit = HISTB_DMX_CA_DISABLE_TDES;
+		hardonly_bit = HISTB_DMX_CA_HARDONLY_OTHERS;
+		break;
+	default:
+		return false;
+	}
+
+	if (dmx->ca_info & dis_bit)
+		return false;
+	if (!encrypted && (dmx->ca_info & hardonly_bit))
+		return false;
+	return true;
+}
+
+static bool histb_dmx_has_clear_ca(struct histb_dmx *dmx)
+{
+	u32 algo, mode;
+	u8 cw_type, tab_id;
+
+	for (algo = HISTB_CA_ALGO_DVBCSA; algo <= HISTB_CA_ALGO_TDES; algo++)
+		for (mode = HISTB_CA_MODE_ECB; mode <= HISTB_CA_MODE_CISSA; mode++)
+			if (!histb_dmx_resolve_ca_mode(algo, mode, &cw_type, &tab_id) &&
+			    histb_dmx_algo_supported(dmx, algo, mode, false))
+				return true;
+
+	return false;
+}
+
+static bool histb_dmx_is_aes_cissa(u32 algo, u32 cipher_mode)
+{
+	return algo == HISTB_CA_ALGO_AES128 &&
+	       cipher_mode == HISTB_CA_MODE_CISSA;
+}
+
+static unsigned int histb_dmx_iv_reverse_len(u8 cw_type)
+{
+	/*
+	 * HiPVRV200 expects IV bytes in reverse order relative to standard
+	 * big-endian byte arrays across CBC, CTR and IPTV modes: 16 bytes for
+	 * 128-bit block ciphers (AES, SM4) and 8 bytes in the low words for
+	 * 64-bit block ciphers (DES, TDES).
+	 */
+	switch (cw_type) {
+	case HISTB_CW_TYPE_AES_CBC:
+	case HISTB_CW_TYPE_AES_IPTV:
+	case HISTB_CW_TYPE_AES_CTR:
+	case HISTB_CW_TYPE_SM4_CBC:
+	case HISTB_CW_TYPE_SM4_IPTV:
+		return 16;
+	case HISTB_CW_TYPE_DES_CBC:
+	case HISTB_CW_TYPE_DES_IPTV:
+	case HISTB_CW_TYPE_TDES_CBC:
+	case HISTB_CW_TYPE_TDES_IPTV:
+		return 8;
+	default:
+		return 0;
+	}
+}
+
+static void histb_dmx_set_secure_key_locked(struct histb_dmx *dmx,
+					    unsigned int slot, bool secure)
+{
+	if (!dmx->cw_secure_regs)
+		return;
+
+	histb_dmx_update_bits(dmx, HISTB_DMX_CW_SECURE_FLAG, BIT(slot),
+			      secure ? BIT(slot) : 0);
+}
+
+static void histb_dmx_write_cw_data_locked(struct histb_dmx *dmx,
+					   unsigned int slot,
+					   unsigned int parity, u8 cw_type,
+					   bool is_iv,
+					   const u8 data[HISTB_DMX_CA_MAX_KEY_LEN])
+{
+	u32 cw_set = dmx->cw_secure_regs ? HISTB_DMX_SEC_CW_SET :
+					   HISTB_DMX_CW_SET;
+	u32 cw_data = dmx->cw_secure_regs ? HISTB_DMX_SEC_CW_DATA :
+					    HISTB_DMX_CW_DATA;
 	unsigned int word;
 	u32 ctrl;
 
-	/* CV200 consumes the BSP's complete 16-byte key-register transaction.
-	 * The DVB CSA2 ABI supplies eight bytes; zero the unused tail without
-	 * reading past the userspace CW, including when clearing a key slot. */
+	/* HiPVRV200 consumes a complete 16-byte key/IV register transaction. */
 	for (word = 0; word < 4; word++) {
-		ctrl = readl(dmx->regs + HISTB_DMX_CW_SET);
+		ctrl = readl(dmx->regs + cw_set);
 		ctrl &= ~(HISTB_DMX_CW_WORD | HISTB_DMX_CW_PARITY |
 			  HISTB_DMX_CW_GROUP | HISTB_DMX_CW_TYPE |
 			  HISTB_DMX_CW_IV);
 		ctrl |= FIELD_PREP(HISTB_DMX_CW_WORD, word) |
-			FIELD_PREP(HISTB_DMX_CW_GROUP, slot);
+			FIELD_PREP(HISTB_DMX_CW_GROUP, slot) |
+			FIELD_PREP(HISTB_DMX_CW_TYPE, cw_type);
 		if (parity)
 			ctrl |= HISTB_DMX_CW_PARITY;
+		if (is_iv)
+			ctrl |= HISTB_DMX_CW_IV;
 
-		writel(ctrl, dmx->regs + HISTB_DMX_CW_SET);
-		writel(word < 2 ? get_unaligned_le32(cw + word * sizeof(u32)) : 0,
-		       dmx->regs + HISTB_DMX_CW_DATA);
+		writel(ctrl, dmx->regs + cw_set);
+		writel(get_unaligned_le32(data + word * sizeof(u32)),
+		       dmx->regs + cw_data);
 	}
 
-	readl(dmx->regs + HISTB_DMX_CW_DATA);
+	readl(dmx->regs + cw_data);
+}
+
+static void histb_dmx_write_cw_locked(struct histb_dmx *dmx,
+				      unsigned int slot, unsigned int parity,
+				      u8 cw_type,
+				      const u8 cw[HISTB_DMX_CA_MAX_KEY_LEN])
+{
+	histb_dmx_write_cw_data_locked(dmx, slot, parity, cw_type, false, cw);
+}
+
+static void histb_dmx_write_iv_locked(struct histb_dmx *dmx,
+				      unsigned int slot, unsigned int parity,
+				      u8 cw_type,
+				      const u8 iv[HISTB_DMX_CA_MAX_KEY_LEN])
+{
+	unsigned int len = histb_dmx_iv_reverse_len(cw_type);
+	u8 tmp[HISTB_DMX_CA_MAX_KEY_LEN];
+	unsigned int i;
+
+	if (len) {
+		for (i = 0; i < len; i++)
+			tmp[i] = iv[len - 1 - i];
+		if (len < sizeof(tmp))
+			memcpy(tmp + len, iv + len, sizeof(tmp) - len);
+		iv = tmp;
+	}
+
+	histb_dmx_write_cw_data_locked(dmx, slot, parity, cw_type, true, iv);
+}
+
+static void histb_dmx_write_cissa_iv_locked(struct histb_dmx *dmx,
+					    unsigned int slot)
+{
+	histb_dmx_write_cw_data_locked(dmx, slot, 0, HISTB_CW_TYPE_AES_CBC,
+				       true, histb_aes_cissa_iv);
+	histb_dmx_write_cw_data_locked(dmx, slot, 1, HISTB_CW_TYPE_AES_CBC,
+				       true, histb_aes_cissa_iv);
 }
 
 static int histb_dmx_advca_load_sk(const u8 sk[16], u32 *secure_flag)
@@ -531,21 +971,38 @@ static int histb_dmx_write_cw_enc_locked(unsigned int slot,
 }
 
 static void histb_dmx_clear_cw_locked(struct histb_dmx *dmx,
-				      unsigned int slot)
+				      unsigned int slot, u8 cw_type)
 {
-	static const u8 zero_cw[8];
+	static const u8 zero_cw[HISTB_DMX_CA_MAX_KEY_LEN];
 
-	/* Clear both plain key RAM and (when armed) secure ADVCA key RAM. */
-	histb_dmx_write_cw_locked(dmx, slot, 0, zero_cw);
-	histb_dmx_write_cw_locked(dmx, slot, 1, zero_cw);
-	histb_dmx_advca_clear_group(slot);
+	/* Clear both plain key/IV RAM and (when armed) secure ADVCA key RAM. */
+	histb_dmx_write_cw_data_locked(dmx, slot, 0, cw_type, true, zero_cw);
+	histb_dmx_write_cw_data_locked(dmx, slot, 1, cw_type, true, zero_cw);
+	histb_dmx_write_cw_data_locked(dmx, slot, 0, cw_type, false, zero_cw);
+	histb_dmx_write_cw_data_locked(dmx, slot, 1, cw_type, false, zero_cw);
+	if (dmx->soc->advca_sip)
+		histb_dmx_advca_clear_group(slot);
 }
 
 static void histb_dmx_replay_cw_locked(struct histb_dmx *dmx,
 				       struct histb_dmx_input *input,
 				       unsigned int index, unsigned int slot)
 {
+	u32 algo = input->ca_algo[index];
+	u32 cipher_mode = input->ca_cipher_mode[index];
+	u8 cw_type = input->ca_cw_type[index];
 	unsigned int parity;
+
+	if (histb_dmx_is_aes_cissa(algo, cipher_mode)) {
+		histb_dmx_write_cissa_iv_locked(dmx, slot);
+	} else {
+		for (parity = 0; parity < 2; parity++) {
+			if (!input->ca_iv_valid[index][parity])
+				continue;
+			histb_dmx_write_iv_locked(dmx, slot, parity, cw_type,
+						  input->ca_iv[index][parity]);
+		}
+	}
 
 	for (parity = 0; parity < 2; parity++) {
 		if (!input->ca_cw_valid[index][parity])
@@ -554,18 +1011,20 @@ static void histb_dmx_replay_cw_locked(struct histb_dmx *dmx,
 			histb_dmx_write_cw_enc_locked(slot, parity,
 						      input->ca_cw[index][parity]);
 		else
-			histb_dmx_write_cw_locked(dmx, slot, parity,
+			histb_dmx_write_cw_locked(dmx, slot, parity, cw_type,
 						  input->ca_cw[index][parity]);
 	}
 }
 
 static int histb_dmx_alloc_ca_slot_locked(struct histb_dmx_input *input,
-					  unsigned int index)
+					  unsigned int index, bool encrypted)
 {
 	struct histb_dmx *dmx = input->dmx;
+	unsigned int slot_limit = dmx->soc->ca_slot_cnt;
 	unsigned int slot;
 
-	if (!dmx->normal_csa2)
+	if (!histb_dmx_algo_supported(dmx, input->ca_algo[index],
+				      input->ca_cipher_mode[index], encrypted))
 		return -EOPNOTSUPP;
 	if (input->ca_slot_hw[index] >= 0)
 		return input->ca_slot_hw[index];
@@ -575,16 +1034,17 @@ static int histb_dmx_alloc_ca_slot_locked(struct histb_dmx_input *input,
 	 * callers can keep stable per-adapter key groups without pre-reserving
 	 * slots in userspace; fall back to the first free slot on contention.
 	 */
-	if (!test_bit(index, dmx->ca_slots))
+	if (index < slot_limit && !test_bit(index, dmx->ca_slots))
 		slot = index;
 	else
-		slot = find_first_zero_bit(dmx->ca_slots, HISTB_DMX_CA_SLOTS);
-	if (slot == HISTB_DMX_CA_SLOTS)
+		slot = find_first_zero_bit(dmx->ca_slots, slot_limit);
+	if (slot >= slot_limit)
 		return -ENOSPC;
 
 	__set_bit(slot, dmx->ca_slots);
 	input->ca_slot_hw[index] = slot;
-	histb_dmx_clear_cw_locked(dmx, slot);
+	histb_dmx_set_secure_key_locked(dmx, slot, true);
+	histb_dmx_clear_cw_locked(dmx, slot, input->ca_cw_type[index]);
 	/* The original normal CSA2 API defaults to OPEN (48-bit) entropy. */
 	histb_dmx_update_bits(dmx, HISTB_DMX_CA_ENTROPY, BIT(slot), 0);
 	histb_dmx_replay_cw_locked(dmx, input, index, slot);
@@ -594,21 +1054,24 @@ static int histb_dmx_alloc_ca_slot_locked(struct histb_dmx_input *input,
 
 static void histb_dmx_set_channel_ca_locked(struct histb_dmx_input *input,
 					    unsigned int channel_id,
-					    int slot)
+					    int index, int slot)
 {
 	struct histb_dmx *dmx = input->dmx;
 	u32 mask = HISTB_DMX_PID_CW_INDEX | HISTB_DMX_PID_DESCRAMBLE;
 	u32 shift = (channel_id % 16) * 2;
+	u32 tab_id;
 
-	if (slot < 0) {
+	if (slot < 0 || index < 0) {
+		histb_dmx_update_bits(dmx, HISTB_DMX_CHAN_CW_TAB(channel_id),
+				      GENMASK(shift + 1, shift), 0);
 		histb_dmx_update_bits(dmx, HISTB_DMX_PID_CTRL(channel_id),
 				      mask, 0);
 		return;
 	}
 
-	/* CSA2 uses CW table zero on HiPVRV200. */
+	tab_id = input->ca_tab_id[index] & 0x3;
 	histb_dmx_update_bits(dmx, HISTB_DMX_CHAN_CW_TAB(channel_id),
-			      GENMASK(shift + 1, shift), 0);
+			      GENMASK(shift + 1, shift), tab_id << shift);
 	histb_dmx_update_bits(dmx, HISTB_DMX_PID_CTRL(channel_id), mask,
 			      FIELD_PREP(HISTB_DMX_PID_CW_INDEX, slot) |
 			      HISTB_DMX_PID_DESCRAMBLE);
@@ -644,7 +1107,7 @@ static void histb_dmx_program_channel_locked(struct histb_dmx_input *input,
 	       dmx->regs + HISTB_DMX_PID_VALUE(channel_id));
 	writel(FIELD_PREP(HISTB_DMX_PID_REC_OQ, input->oq_id),
 	       dmx->regs + HISTB_DMX_PID_REC_BUF(channel_id));
-	histb_dmx_set_channel_ca_locked(input, channel_id, slot);
+	histb_dmx_set_channel_ca_locked(input, channel_id, index, slot);
 	histb_dmx_set_channel_record_locked(input, channel_id,
 					    histb_dmx_select_pid(input));
 }
@@ -774,7 +1237,8 @@ static void histb_dmx_release_ca_slot_locked(struct histb_dmx_input *input,
 		if (input->ca_pid_slot[pid] == index)
 			return;
 
-	histb_dmx_clear_cw_locked(dmx, slot);
+	histb_dmx_clear_cw_locked(dmx, slot, input->ca_cw_type[index]);
+	histb_dmx_set_secure_key_locked(dmx, slot, false);
 	histb_dmx_update_bits(dmx, HISTB_DMX_CA_ENTROPY, BIT(slot), 0);
 	__clear_bit(slot, dmx->ca_slots);
 	input->ca_slot_hw[index] = -1;
@@ -790,15 +1254,23 @@ static void histb_dmx_reset_ca_locked(struct histb_dmx_input *input)
 		struct histb_dmx_channel *channel = &dmx->channels[id];
 
 		if (channel->used && channel->input == input->port)
-			histb_dmx_set_channel_ca_locked(input, id, -1);
+			histb_dmx_set_channel_ca_locked(input, id, -1, -1);
 	}
 
 	memset(input->ca_pid_slot, -1, sizeof(input->ca_pid_slot));
+	/* Scrub hardware CW/IV RAM with each slot's cw_type before zeroing metadata. */
+	for (index = 0; index < dmx->soc->ca_slot_cnt; index++)
+		histb_dmx_release_ca_slot_locked(input, index);
+
+	memset(input->ca_algo, 0, sizeof(input->ca_algo));
+	memset(input->ca_cipher_mode, 0, sizeof(input->ca_cipher_mode));
+	memset(input->ca_cw_type, 0, sizeof(input->ca_cw_type));
+	memset(input->ca_tab_id, 0, sizeof(input->ca_tab_id));
 	memset(input->ca_cw, 0, sizeof(input->ca_cw));
 	memset(input->ca_cw_valid, 0, sizeof(input->ca_cw_valid));
 	memset(input->ca_cw_encrypted, 0, sizeof(input->ca_cw_encrypted));
-	for (index = 0; index < HISTB_DMX_CA_SLOTS; index++)
-		histb_dmx_release_ca_slot_locked(input, index);
+	memset(input->ca_iv, 0, sizeof(input->ca_iv));
+	memset(input->ca_iv_valid, 0, sizeof(input->ca_iv_valid));
 }
 
 static int histb_dmx_ca_set_pid_locked(struct histb_dmx_input *input,
@@ -813,14 +1285,15 @@ static int histb_dmx_ca_set_pid_locked(struct histb_dmx_input *input,
 	int ret;
 
 	if (ca_pid->pid >= DMX_MAX_PID || ca_pid->index < -1 ||
-	    ca_pid->index >= HISTB_DMX_CA_SLOTS)
+	    ca_pid->index >= (int)dmx->soc->ca_slot_cnt)
 		return -EINVAL;
 	if (ca_pid->index >= 0 &&
 	    (input->all_pid_count || input->software_feed_count))
 		return -ENOSPC;
 
 	if (ca_pid->index >= 0) {
-		slot = histb_dmx_alloc_ca_slot_locked(input, ca_pid->index);
+		slot = histb_dmx_alloc_ca_slot_locked(input, ca_pid->index,
+						      false);
 		if (slot < 0)
 			return slot;
 	}
@@ -832,7 +1305,8 @@ static int histb_dmx_ca_set_pid_locked(struct histb_dmx_input *input,
 	channel = histb_dmx_find_channel_locked(input, ca_pid->pid);
 	if (channel) {
 		channel_id = histb_dmx_channel_id(dmx, channel);
-		histb_dmx_set_channel_ca_locked(input, channel_id, slot);
+		histb_dmx_set_channel_ca_locked(input, channel_id,
+						ca_pid->index, slot);
 	}
 
 	ret = input->running ? histb_dmx_update_stream_mode_locked(input) : 0;
@@ -840,7 +1314,7 @@ static int histb_dmx_ca_set_pid_locked(struct histb_dmx_input *input,
 		input->ca_pid_slot[ca_pid->pid] = old_index;
 		if (channel_id >= 0)
 			histb_dmx_set_channel_ca_locked(input, channel_id,
-							old_slot);
+							old_index, old_slot);
 		if (ca_pid->index >= 0 && ca_pid->index != old_index)
 			histb_dmx_release_ca_slot_locked(input, ca_pid->index);
 		return ret;
@@ -851,6 +1325,131 @@ static int histb_dmx_ca_set_pid_locked(struct histb_dmx_input *input,
 
 	/* Return the allocated hardware key-group slot when binding a PID. */
 	return ca_pid->index >= 0 ? slot : 0;
+}
+
+static int histb_dmx_ca_set_descr_mode(struct histb_dmx_input *input,
+				       const struct histb_ca_descr_mode *mode)
+{
+	struct histb_dmx *dmx = input->dmx;
+	u8 cw_type, tab_id;
+	unsigned int id;
+	int slot;
+	int ret;
+
+	if (mode->index >= dmx->soc->ca_slot_cnt)
+		return -EINVAL;
+
+	ret = histb_dmx_resolve_ca_mode(mode->algo, mode->cipher_mode,
+					&cw_type, &tab_id);
+	if (ret)
+		return ret;
+
+	mutex_lock(&dmx->ca_lock);
+	if (dmx->removed) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	if (!histb_dmx_algo_supported(dmx, mode->algo, mode->cipher_mode,
+				      false)) {
+		ret = -EOPNOTSUPP;
+		goto unlock;
+	}
+
+	input->ca_algo[mode->index] = mode->algo;
+	input->ca_cipher_mode[mode->index] = mode->cipher_mode;
+	input->ca_cw_type[mode->index] = cw_type;
+	input->ca_tab_id[mode->index] = tab_id;
+	memset(input->ca_cw[mode->index], 0, sizeof(input->ca_cw[mode->index]));
+	memset(input->ca_cw_valid[mode->index], 0,
+	       sizeof(input->ca_cw_valid[mode->index]));
+	memset(input->ca_cw_encrypted[mode->index], 0,
+	       sizeof(input->ca_cw_encrypted[mode->index]));
+	memset(input->ca_iv[mode->index], 0, sizeof(input->ca_iv[mode->index]));
+	memset(input->ca_iv_valid[mode->index], 0,
+	       sizeof(input->ca_iv_valid[mode->index]));
+
+	slot = histb_dmx_alloc_ca_slot_locked(input, mode->index, false);
+	if (slot < 0) {
+		ret = slot;
+		goto unlock;
+	}
+
+	histb_dmx_clear_cw_locked(dmx, slot, cw_type);
+	if (histb_dmx_is_aes_cissa(mode->algo, mode->cipher_mode))
+		histb_dmx_write_cissa_iv_locked(dmx, slot);
+
+	/* Update CW table ID for any active channels already bound to index. */
+	for (id = 0; id < HISTB_DMX_HW_CHANNELS; id++) {
+		struct histb_dmx_channel *ch = &dmx->channels[id];
+
+		if (ch->used && ch->input == input->port &&
+		    input->ca_pid_slot[ch->pid] == (int)mode->index)
+			histb_dmx_set_channel_ca_locked(input, id,
+							mode->index, slot);
+	}
+
+unlock:
+	mutex_unlock(&dmx->ca_lock);
+	return ret;
+}
+
+static int histb_dmx_ca_set_descr_data(struct histb_dmx_input *input,
+				       const struct histb_ca_descr_data *data)
+{
+	struct histb_dmx *dmx = input->dmx;
+	u8 raw[HISTB_DMX_CA_MAX_KEY_LEN] = {};
+	u32 algo, cipher_mode;
+	u8 cw_type;
+	int slot;
+	int ret = 0;
+
+	if (data->index >= dmx->soc->ca_slot_cnt || data->parity > 1 ||
+	    (data->data_type != HISTB_CA_DATA_IV &&
+	     data->data_type != HISTB_CA_DATA_KEY) ||
+	    !data->length || data->length > HISTB_DMX_CA_MAX_KEY_LEN ||
+	    !data->data)
+		return -EINVAL;
+
+	if (copy_from_user(raw, data->data, data->length))
+		return -EFAULT;
+
+	mutex_lock(&dmx->ca_lock);
+	if (dmx->removed) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	slot = histb_dmx_alloc_ca_slot_locked(input, data->index, false);
+	if (slot < 0) {
+		ret = slot;
+		goto unlock;
+	}
+
+	algo = input->ca_algo[data->index];
+	cipher_mode = input->ca_cipher_mode[data->index];
+	cw_type = input->ca_cw_type[data->index];
+
+	if (data->data_type == HISTB_CA_DATA_IV) {
+		if (!histb_dmx_is_aes_cissa(algo, cipher_mode)) {
+			histb_dmx_write_iv_locked(dmx, slot, data->parity,
+						  cw_type, raw);
+			memcpy(input->ca_iv[data->index][data->parity], raw,
+			       sizeof(raw));
+			input->ca_iv_valid[data->index][data->parity] = true;
+		}
+	} else {
+		histb_dmx_write_cw_locked(dmx, slot, data->parity, cw_type,
+					  raw);
+		memcpy(input->ca_cw[data->index][data->parity], raw,
+		       sizeof(raw));
+		input->ca_cw_valid[data->index][data->parity] = true;
+		input->ca_cw_encrypted[data->index][data->parity] = false;
+	}
+
+unlock:
+	mutex_unlock(&dmx->ca_lock);
+	return ret;
 }
 
 static int histb_dmx_ca_ioctl(struct file *file, unsigned int cmd, void *arg)
@@ -879,41 +1478,47 @@ static int histb_dmx_ca_ioctl(struct file *file, unsigned int cmd, void *arg)
 		break;
 	case CA_GET_CAP: {
 		struct ca_caps *caps = arg;
+		bool avail = dmx->ca_clear_any;
 
 		caps->slot_num = 0;
 		caps->slot_type = CA_DESCR;
-		caps->descr_num = dmx->normal_csa2 ? HISTB_DMX_CA_SLOTS : 0;
-		caps->descr_type = dmx->normal_csa2 ? CA_ECD : 0;
+		caps->descr_num = avail ? dmx->soc->ca_slot_cnt : 0;
+		caps->descr_type = avail ? CA_ECD : 0;
 		break;
 	}
 	case CA_GET_DESCR_INFO: {
 		struct ca_descr_info *info = arg;
+		bool avail = dmx->ca_clear_any;
 
-		info->num = dmx->normal_csa2 ? HISTB_DMX_CA_SLOTS : 0;
-		info->type = dmx->normal_csa2 ? CA_ECD : 0;
+		info->num = avail ? dmx->soc->ca_slot_cnt : 0;
+		info->type = avail ? CA_ECD : 0;
 		break;
 	}
 	case CA_SET_DESCR: {
 		const struct ca_descr *descr = arg;
+		u8 cw[HISTB_DMX_CA_MAX_KEY_LEN] = {};
 		int slot;
 
-		if (descr->index >= HISTB_DMX_CA_SLOTS || descr->parity > 1)
+		if (descr->index >= dmx->soc->ca_slot_cnt || descr->parity > 1)
 			return -EINVAL;
+		memcpy(cw, descr->cw, sizeof(descr->cw));
 
 		mutex_lock(&dmx->ca_lock);
 		if (dmx->removed) {
 			ret = -ENODEV;
 			goto unlock_descr;
 		}
-		slot = histb_dmx_alloc_ca_slot_locked(input, descr->index);
+		slot = histb_dmx_alloc_ca_slot_locked(input, descr->index,
+						      false);
 		if (slot < 0)
 			ret = slot;
 		else
 			histb_dmx_write_cw_locked(dmx, slot, descr->parity,
-						  descr->cw);
+						  input->ca_cw_type[descr->index],
+						  cw);
 		if (!ret) {
 			memcpy(input->ca_cw[descr->index][descr->parity],
-			       descr->cw, sizeof(descr->cw));
+			       cw, sizeof(cw));
 			input->ca_cw_valid[descr->index][descr->parity] = true;
 			input->ca_cw_encrypted[descr->index][descr->parity] = false;
 		}
@@ -921,19 +1526,45 @@ unlock_descr:
 		mutex_unlock(&dmx->ca_lock);
 		break;
 	}
+	case HISTB_CA_SET_DESCR_MODE:
+		ret = histb_dmx_ca_set_descr_mode(input, arg);
+		break;
+	case HISTB_CA_SET_DESCR_DATA:
+		ret = histb_dmx_ca_set_descr_data(input, arg);
+		break;
+#ifdef CONFIG_COMPAT
+	case HISTB_CA_SET_DESCR_DATA32: {
+		const struct histb_ca_descr_data32 *d32 = arg;
+		struct histb_ca_descr_data data = {
+			.index = d32->index,
+			.parity = d32->parity,
+			.data_type = d32->data_type,
+			.length = d32->length,
+			.data = compat_ptr(d32->data),
+		};
+
+		ret = histb_dmx_ca_set_descr_data(input, &data);
+		break;
+	}
+#endif
 	case HISTB_CA_SET_DESCR_ENC: {
 		const struct histb_ca_descr_enc *descr = arg;
+		u8 cw[HISTB_DMX_CA_MAX_KEY_LEN] = {};
 		int slot;
 
-		if (descr->index >= HISTB_DMX_CA_SLOTS || descr->parity > 1)
+		if (!dmx->soc->advca_sip)
+			return -EOPNOTSUPP;
+		if (descr->index >= dmx->soc->ca_slot_cnt || descr->parity > 1)
 			return -EINVAL;
+		memcpy(cw, descr->cw, sizeof(descr->cw));
 
 		mutex_lock(&dmx->ca_lock);
 		if (dmx->removed) {
 			ret = -ENODEV;
 			goto unlock_descr_enc;
 		}
-		slot = histb_dmx_alloc_ca_slot_locked(input, descr->index);
+		slot = histb_dmx_alloc_ca_slot_locked(input, descr->index,
+						      !!descr->encrypted);
 		if (slot < 0)
 			ret = slot;
 		else if (descr->encrypted)
@@ -941,10 +1572,11 @@ unlock_descr:
 							    descr->cw);
 		else
 			histb_dmx_write_cw_locked(dmx, slot, descr->parity,
-						  descr->cw);
+						  input->ca_cw_type[descr->index],
+						  cw);
 		if (!ret) {
 			memcpy(input->ca_cw[descr->index][descr->parity],
-			       descr->cw, sizeof(descr->cw));
+			       cw, sizeof(cw));
 			input->ca_cw_valid[descr->index][descr->parity] = true;
 			input->ca_cw_encrypted[descr->index][descr->parity] =
 				!!descr->encrypted;
@@ -957,6 +1589,8 @@ unlock_descr_enc:
 		const struct histb_ca_sk *sk = arg;
 		u32 secure_flag = 0;
 
+		if (!dmx->soc->advca_sip)
+			return -EOPNOTSUPP;
 		mutex_lock(&dmx->ca_lock);
 		if (dmx->removed) {
 			ret = -ENODEV;
@@ -1093,6 +1727,9 @@ static int histb_dmx_ca_open(struct inode *inode, struct file *file)
 static const struct file_operations histb_dmx_ca_fops = {
 	.owner = THIS_MODULE,
 	.unlocked_ioctl = dvb_generic_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
 	.open = histb_dmx_ca_open,
 	.release = histb_dmx_ca_release,
 	.llseek = noop_llseek,
@@ -1147,14 +1784,51 @@ static void histb_dmx_set_fq_irq_locked(struct histb_dmx *dmx, u32 mask, u32 val
 	readl(dmx->regs + HISTB_ENA_FQ_CHANNEL0);
 }
 
+static u32 histb_dmx_active_int_type_locked(const struct histb_dmx *dmx)
+{
+	u32 mask = HISTB_INT_TYPE_REGION0;
+	unsigned int p;
+
+	for (p = 0; p < HISTB_DMX_MAX_RAM_PORTS; p++)
+		if (dmx->active_ram_ports & BIT(p))
+			mask |= HISTB_INT_TYPE_IP(p);
+
+	return mask;
+}
+
 static bool histb_dmx_irq_owned_locked(struct histb_dmx *dmx)
 {
 	return (readl(dmx->regs + HISTB_PVR_INT_SCAN) &
 		HISTB_PVR_INT_DATA_AVAILABLE) ||
 	       (readl(dmx->regs + HISTB_INT_STA_ALL) & HISTB_INT_ALL) ||
 	       (readl(dmx->regs + HISTB_INT_STA_TYPE) &
-		HISTB_INT_TYPE_REGION0) ||
+		histb_dmx_active_int_type_locked(dmx)) ||
 	       readl(dmx->regs + HISTB_INT_OQ_DESC0);
+}
+
+static unsigned long histb_dmx_capture_ip_locked(struct histb_dmx *dmx)
+{
+	unsigned long fired = 0;
+	unsigned int p;
+
+	if (!dmx->active_ram_ports)
+		return 0;
+
+	for (p = 0; p < HISTB_DMX_MAX_RAM_PORTS; p++) {
+		u32 status;
+
+		if (!(dmx->active_ram_ports & BIT(p)))
+			continue;
+		status = readl(dmx->regs + HISTB_IP_IINT_INT(p)) &
+			 HISTB_IP_INT_RAW_MASK;
+		if (!status)
+			continue;
+		writel(status, dmx->regs + HISTB_IP_IRAW_INT(p));
+		readl(dmx->regs + HISTB_IP_IRAW_INT(p));
+		fired |= BIT(p);
+	}
+
+	return fired;
 }
 
 static u32 histb_dmx_capture_fq_locked(struct histb_dmx *dmx)
@@ -1219,13 +1893,14 @@ static void histb_dmx_set_irq_live(struct histb_dmx *dmx, bool live)
 
 	spin_lock_irqsave(&dmx->reg_lock, flags);
 	if (live) {
-		writel(HISTB_INT_TYPE_REGION0,
+		writel(histb_dmx_active_int_type_locked(dmx),
 		       dmx->regs + HISTB_ENA_INT_TYPE);
 		readl(dmx->regs + HISTB_ENA_INT_TYPE);
 		writel(HISTB_INT_ALL, dmx->regs + HISTB_ENA_INT_ALL);
 		readl(dmx->regs + HISTB_ENA_INT_ALL);
 		dmx->irq_live = true;
-		histb_dmx_set_pvr_irq_locked(dmx, dmx->active_oqs != 0);
+		histb_dmx_set_pvr_irq_locked(dmx, dmx->active_oqs != 0 ||
+					     dmx->active_ram_ports != 0);
 	} else {
 		dmx->irq_live = false;
 		histb_dmx_set_pvr_irq_locked(dmx, false);
@@ -1240,6 +1915,7 @@ static void histb_dmx_set_irq_live(struct histb_dmx *dmx, bool live)
 static void histb_dmx_mask_all_interrupts(struct histb_dmx *dmx)
 {
 	unsigned long flags;
+	unsigned int p;
 
 	spin_lock_irqsave(&dmx->reg_lock, flags);
 	dmx->irq_live = false;
@@ -1247,7 +1923,12 @@ static void histb_dmx_mask_all_interrupts(struct histb_dmx *dmx)
 	dmx->fq_pending = 0;
 	dmx->fq_overflow_pending = 0;
 	dmx->active_oqs = 0;
+	dmx->active_ram_ports = 0;
 	histb_dmx_set_pvr_irq_locked(dmx, false);
+	for (p = 0; p < dmx->soc->ram_port_cnt; p++) {
+		writel(0, dmx->regs + HISTB_IP_IENA_INT(p));
+		writel(HISTB_IP_INT_RAW_MASK, dmx->regs + HISTB_IP_IRAW_INT(p));
+	}
 	writel(0, dmx->regs + HISTB_ENA_FQ_CHANNEL0);
 	readl(dmx->regs + HISTB_ENA_FQ_CHANNEL0);
 	writel(0, dmx->regs + HISTB_ENA_OQ_DESC0);
@@ -1259,8 +1940,64 @@ static void histb_dmx_mask_all_interrupts(struct histb_dmx *dmx)
 	spin_unlock_irqrestore(&dmx->reg_lock, flags);
 }
 
+static void histb_dmx_init_smmu_v2(struct histb_dmx *dmx)
+{
+	/* No demux-local page table; use DMA API addresses on our queues. */
+	if (dmx->soc->smmu_v2)
+		writel(1, dmx->regs + HISTB_SMMU_GLB_BYPASS);
+}
+
+static void histb_dmx_init_descrambler(struct histb_dmx *dmx)
+{
+	u32 probe = FIELD_PREP(HISTB_DMX_CW_WORD, 3);
+	unsigned int raw_dmx;
+
+	/* Match BSP DescInitHardFlag() byte/word order for AES/DES/SM4/TDES. */
+	histb_dmx_update_bits(dmx, HISTB_DMX_CW_CTRL0,
+			      HISTB_DMX_CW_CTRL0_ORDER,
+			      HISTB_DMX_CW_CTRL0_ORDER);
+	histb_dmx_update_bits(dmx, HISTB_DMX_CW_CTRL1,
+			      HISTB_DMX_CW_CTRL1_ORDER,
+			      HISTB_DMX_CW_CTRL1_ORDER);
+	histb_dmx_update_bits(dmx, HISTB_DMX_CW_CTRL2,
+			      HISTB_DMX_CW_CTRL2_ORDER,
+			      HISTB_DMX_CW_CTRL2_ORDER);
+
+	/* Enable per-demux IV support for CBC/IPTV/CISSA/CTR modes. */
+	for (raw_dmx = 0; raw_dmx < dmx->soc->raw_dmx_cnt; raw_dmx++)
+		histb_dmx_update_bits(dmx, HISTB_DMX_CW_SET_DMX(raw_dmx),
+				      HISTB_DMX_CW_IV_EN, HISTB_DMX_CW_IV_EN);
+
+	/* Enable CSA3 (active-high) and SM4 (active-low) descrambler clocks. */
+	histb_dmx_update_bits(dmx, HISTB_PVR_CLK_EN,
+			      HISTB_PVR_CLK_CSA3_EN | HISTB_PVR_CLK_SM4_DIS,
+			      HISTB_PVR_CLK_CSA3_EN);
+
+	/*
+	 * HiPVRV200 splits CW_SET/CW_DATA into non-secure (0x3b80/0x3b84) and
+	 * secure (0x3e00/0x3e04 + CW_SECURE_FLAG 0x3e10) register banks: a CPU
+	 * executing with a non-secure bus view can only write 0x3b80, whereas
+	 * a CPU with a secure bus view (no TEE, e.g. MV310 Secure view) can
+	 * only write 0x3e00/0x3e10. Probe non-secure first so NS-EL1 systems
+	 * never touch the secure bank.
+	 */
+	writel(probe, dmx->regs + HISTB_DMX_CW_SET);
+	if ((readl(dmx->regs + HISTB_DMX_CW_SET) & HISTB_DMX_CW_WORD) == probe) {
+		writel(0, dmx->regs + HISTB_DMX_CW_SET);
+		dmx->cw_secure_regs = false;
+	} else {
+		writel(probe, dmx->regs + HISTB_DMX_SEC_CW_SET);
+		dmx->cw_secure_regs =
+			(readl(dmx->regs + HISTB_DMX_SEC_CW_SET) &
+			 HISTB_DMX_CW_WORD) == probe;
+		writel(0, dmx->regs + HISTB_DMX_SEC_CW_SET);
+		if (dmx->cw_secure_regs)
+			writel(0, dmx->regs + HISTB_DMX_CW_SECURE_FLAG);
+	}
+}
+
 /*
- * CV200's original demux setup has one global mode bit which is required
+ * HiPVRV200's original demux setup has one global mode bit which is required
  * when more than one logical channel uses the same PID.  Keep this as a
  * separate, checked initialization transaction: silently omitting it makes
  * the first PID owner win and leaves later inputs empty.
@@ -1270,7 +2007,7 @@ static int histb_dmx_init_original(struct histb_dmx *dmx)
 	unsigned int raw_dmx;
 	u32 value;
 
-	for (raw_dmx = 0; raw_dmx < HISTB_DMX_RAW_DEMUXES; raw_dmx++) {
+	for (raw_dmx = 0; raw_dmx < dmx->soc->raw_dmx_cnt; raw_dmx++) {
 		histb_dmx_update_bits(dmx, HISTB_DMX_GLB_CTRL3(raw_dmx),
 				      HISTB_DMX_SPS_REF_REC_CHANNEL,
 				      FIELD_PREP(HISTB_DMX_SPS_REF_REC_CHANNEL,
@@ -1323,8 +2060,9 @@ static void histb_dmx_set_oq_irq(struct histb_dmx_input *input, bool enable)
 		dmx->active_oqs &= ~bit;
 		histb_dmx_ack_oq_locked(dmx, bit);
 	}
-	histb_dmx_set_pvr_irq_locked(dmx,
-				     dmx->irq_live && dmx->active_oqs);
+	histb_dmx_set_pvr_irq_locked(dmx, dmx->irq_live &&
+				     (dmx->active_oqs ||
+				      dmx->active_ram_ports));
 	spin_unlock_irqrestore(&dmx->reg_lock, flags);
 }
 
@@ -1363,10 +2101,6 @@ static int histb_dmx_parse_mode(struct device *dev, struct device_node *np,
 		of_property_read_bool(np, "hisilicon,cv200-legacy-ts-tuning");
 	input->hardware_pid_filtering =
 		of_property_read_bool(np, "hisilicon,hardware-pid-filtering");
-	input->block_count = input->legacy_ts_tuning ?
-		HISTB_TS_LEGACY_BLOCK_COUNT : HISTB_TS_DEFAULT_BLOCK_COUNT;
-	input->fq_depth = input->block_count + 1;
-	input->oq_depth = input->block_count;
 	input->serial_data_line = 0;
 	of_property_read_u32(np, "hisilicon,serial-data-line",
 			     &input->serial_data_line);
@@ -1445,24 +2179,423 @@ static void histb_dmx_configure_port(struct histb_dmx_input *input)
 	       dmx->regs + HISTB_TS_ERROR_CTRL(input->port));
 }
 
-static void histb_dmx_route_input(struct histb_dmx_input *input)
+static void histb_dmx_route_source(struct histb_dmx *dmx, u32 dmx_id,
+				   u32 source)
 {
 	u32 offset;
 	u32 shift;
-	u32 source;
 
-	if (input->port < 4) {
+	if (dmx_id < 4) {
 		offset = HISTB_SWITCH_CFG0;
-		shift = input->port * 8;
+		shift = dmx_id * 8;
 	} else {
 		offset = HISTB_SWITCH_CFG1;
-		shift = (input->port - 4) * 8;
+		shift = (dmx_id - 4) * 8;
 	}
 
-	source = input->port + 1;
-
-	histb_dmx_update_bits(input->dmx, offset,
+	histb_dmx_update_bits(dmx, offset,
 			      GENMASK(shift + 7, shift), source << shift);
+}
+
+static void histb_dmx_route_input(struct histb_dmx_input *input)
+{
+	if (input->mem_mode && input->ram_port >= 0)
+		histb_dmx_route_source(input->dmx, input->port,
+				       HISTB_RAM_PORT_SOURCE_BASE +
+				       input->ram_port);
+	else if (input->has_tsi)
+		histb_dmx_route_source(input->dmx, input->port,
+				       input->port + 1);
+}
+
+static void histb_dmx_ram_set_bp_fq(struct histb_dmx *dmx, unsigned int p,
+				    unsigned int fq_id, bool enable)
+{
+	u32 off = fq_id >> 5;
+	u32 bit = BIT(fq_id & 31);
+
+	histb_dmx_update_bits(dmx, HISTB_IP_BP_FQ_CFG(p, off), bit,
+			      enable ? bit : 0);
+	if (!enable) {
+		writel(0, dmx->regs + HISTB_IP_BP_FQ_STA(p, 0));
+		writel(0, dmx->regs + HISTB_IP_BP_FQ_STA(p, 1));
+	}
+}
+
+static int histb_dmx_alloc_ram_port(struct histb_dmx *dmx, unsigned int p)
+{
+	struct histb_ram_port *ram = &dmx->ram_ports[p];
+	struct device *dev = dmx->dev;
+	size_t desc_bytes = (HISTB_RAM_DESC_DEPTH + 1) * sizeof(*ram->desc_cpu);
+
+	mutex_init(&ram->lock);
+	init_waitqueue_head(&ram->waitq);
+
+	ram->desc_cpu = dmam_alloc_coherent(dev, desc_bytes, &ram->desc_dma,
+					    GFP_KERNEL);
+	if (!ram->desc_cpu)
+		return -ENOMEM;
+
+	ram->buf_cpu = dmam_alloc_coherent(dev, HISTB_RAM_BUF_SIZE,
+					   &ram->buf_dma, GFP_KERNEL);
+	if (!ram->buf_cpu)
+		return -ENOMEM;
+
+	return 0;
+}
+
+static int histb_dmx_ram_flush(struct histb_dmx *dmx, unsigned int p)
+{
+	u32 status;
+	int ret;
+
+	writel(1, dmx->regs + HISTB_IP_TS_OUT_STOP(p));
+	writel(HISTB_IP_INT_RAW_MASK, dmx->regs + HISTB_IP_IRAW_INT(p));
+	writel(1, dmx->regs + HISTB_IP_CLRCHN_REQ(p));
+	ret = readl_poll_timeout(dmx->regs + HISTB_IP_IRAW_INT(p), status,
+				 status & HISTB_IP_INT_CLEAR_DONE, 10,
+				 HISTB_DMX_CLEAR_TIMEOUT_US);
+	writel(HISTB_IP_INT_RAW_MASK, dmx->regs + HISTB_IP_IRAW_INT(p));
+	writel(0, dmx->regs + HISTB_IP_BP_FQ_STA(p, 0));
+	writel(0, dmx->regs + HISTB_IP_BP_FQ_STA(p, 1));
+	return ret;
+}
+
+static int histb_dmx_ram_start_locked(struct histb_dmx *dmx, unsigned int p)
+{
+	struct histb_ram_port *ram = &dmx->ram_ports[p];
+	unsigned long flags;
+	u32 sync_cfg, ptr;
+	int ret;
+
+	/* Enable RAM input port clock gate. */
+	histb_dmx_update_bits(dmx, HISTB_PVR_CLK_EN, HISTB_PVR_CLK_IP_EN(p),
+			      HISTB_PVR_CLK_IP_EN(p));
+
+	/* Do not overwrite a descriptor until hardware has flushed it. */
+	ret = histb_dmx_ram_flush(dmx, p);
+	if (ret)
+		return ret;
+
+	ptr = readl(dmx->regs + HISTB_IP_DESC_PTR(p));
+	ram->desc_read = FIELD_GET(HISTB_IP_DESC_RPTR, ptr);
+	ram->desc_write = FIELD_GET(HISTB_IP_DESC_WPTR, ptr);
+	if (ram->desc_read >= HISTB_RAM_DESC_DEPTH ||
+	    ram->desc_read != ram->desc_write)
+		return -EIO;
+
+	memset(ram->desc_cpu, 0,
+	       (HISTB_RAM_DESC_DEPTH + 1) * sizeof(*ram->desc_cpu));
+	ram->buf_write = 0;
+	ram->buf_read = 0;
+	dma_wmb();
+
+	/* 188-byte TS packets, fast sync lock threshold for DVR bursts. */
+	sync_cfg = FIELD_PREP(HISTB_IP_SYNC_TYPE, 0) |
+		   FIELD_PREP(HISTB_IP_LOSS_TH, 1) |
+		   FIELD_PREP(HISTB_IP_SYNC_TH, 1);
+	writel(sync_cfg, dmx->regs + HISTB_IP_SYNC_TH_CFG(p));
+	writel(FIELD_PREP(HISTB_IP_SYNC_LEN1, HISTB_TS_PACKET_SIZE) |
+	       FIELD_PREP(HISTB_IP_SYNC_LEN2, 204),
+	       dmx->regs + HISTB_IP_SYNC_LEN(p));
+
+	writel(HISTB_RAM_DESC_DEPTH, dmx->regs + HISTB_IP_DESC_SIZE(p));
+	writel(lower_32_bits(ram->desc_dma),
+	       dmx->regs + HISTB_IP_DESC_SADDR(p));
+	writel(HISTB_RAM_DEFAULT_RATE, dmx->regs + HISTB_IP_TS_RATE_CFG(p));
+	writel(1, dmx->regs + HISTB_IP_DBG_CNT_EN(p));
+
+	/* Bypass SMMU for this RAM input port (active-high: 1 = bypass). */
+	histb_dmx_update_bits(dmx, HISTB_ENA_IP_SMMU0, BIT(p), BIT(p));
+
+	writel(1, dmx->regs + HISTB_IP_INT_CNT_CFG(p));
+	writel(HISTB_IP_INT_RAW_MASK, dmx->regs + HISTB_IP_IRAW_INT(p));
+	writel(HISTB_IP_INT_DESC_OUT | HISTB_IP_INT_ALL,
+	       dmx->regs + HISTB_IP_IENA_INT(p));
+
+	spin_lock_irqsave(&dmx->reg_lock, flags);
+	dmx->active_ram_ports |= BIT(p);
+	if (dmx->irq_live) {
+		writel(histb_dmx_active_int_type_locked(dmx),
+		       dmx->regs + HISTB_ENA_INT_TYPE);
+		readl(dmx->regs + HISTB_ENA_INT_TYPE);
+		histb_dmx_set_pvr_irq_locked(dmx, true);
+	}
+	spin_unlock_irqrestore(&dmx->reg_lock, flags);
+
+	/* ip_stop_en = 0 starts RAM port output. */
+	writel(0, dmx->regs + HISTB_IP_TS_OUT_STOP(p));
+	WRITE_ONCE(ram->started, true);
+	return 0;
+}
+
+static void histb_dmx_ram_stop_locked(struct histb_dmx *dmx, unsigned int p)
+{
+	struct histb_ram_port *ram = &dmx->ram_ports[p];
+	unsigned long flags;
+
+	if (!ram->started)
+		return;
+
+	ram->started = false;
+
+	spin_lock_irqsave(&dmx->reg_lock, flags);
+	dmx->active_ram_ports &= ~BIT(p);
+	writel(0, dmx->regs + HISTB_IP_IENA_INT(p));
+	writel(HISTB_IP_INT_RAW_MASK, dmx->regs + HISTB_IP_IRAW_INT(p));
+	if (dmx->irq_live) {
+		writel(histb_dmx_active_int_type_locked(dmx),
+		       dmx->regs + HISTB_ENA_INT_TYPE);
+		readl(dmx->regs + HISTB_ENA_INT_TYPE);
+		histb_dmx_set_pvr_irq_locked(dmx, dmx->active_oqs != 0 ||
+					     dmx->active_ram_ports != 0);
+	}
+	spin_unlock_irqrestore(&dmx->reg_lock, flags);
+
+	if (histb_dmx_ram_flush(dmx, p))
+		dev_err_ratelimited(dmx->dev, "RAM input %u flush timed out\n", p);
+}
+
+static void histb_dmx_stop_ram_input(struct histb_dmx_input *input)
+{
+	struct histb_dmx *dmx = input->dmx;
+	struct histb_ram_port *ram;
+	int p = input->ram_port;
+
+	if (p < 0)
+		return;
+
+	ram = &dmx->ram_ports[p];
+	mutex_lock(&ram->lock);
+	if (input->mem_mode && (ram->started || input->running))
+		histb_dmx_ram_set_bp_fq(dmx, p, input->fq_id, false);
+	histb_dmx_ram_stop_locked(dmx, p);
+	mutex_unlock(&ram->lock);
+}
+
+static void histb_dmx_ram_reclaim_locked(struct histb_dmx *dmx,
+					 struct histb_ram_port *ram,
+					 unsigned int p)
+{
+	u32 hw_rptr, safe_rptr;
+
+	hw_rptr = FIELD_GET(HISTB_IP_DESC_RPTR,
+			    readl(dmx->regs + HISTB_IP_DESC_PTR(p)));
+	if (hw_rptr >= HISTB_RAM_DESC_DEPTH || hw_rptr == ram->desc_read)
+		return;
+
+	/*
+	 * Hardware advances ip_desc_rptr on descriptor fetch before DMA
+	 * completes, so only descriptors strictly prior to (hw_rptr - 1) are
+	 * guaranteed finished.  The trailing 0-length sentinel ensures every
+	 * submitted data descriptor becomes reclaimable once HW fetches it.
+	 */
+	safe_rptr = hw_rptr ? hw_rptr - 1 : HISTB_RAM_DESC_DEPTH - 1;
+	while (ram->desc_read != safe_rptr) {
+		u32 end_off = ram->desc_end_off[ram->desc_read];
+
+		if (end_off != U32_MAX)
+			ram->buf_read = end_off;
+		ram->desc_read++;
+		if (ram->desc_read >= HISTB_RAM_DESC_DEPTH)
+			ram->desc_read = 0;
+	}
+}
+
+static void histb_dmx_ram_free_space_locked(const struct histb_ram_port *ram,
+					    u32 *free_descs, size_t *free_bytes)
+{
+	u32 used_descs = (ram->desc_write + HISTB_RAM_DESC_DEPTH -
+			  ram->desc_read) % HISTB_RAM_DESC_DEPTH;
+	u32 used_bytes = (ram->buf_write + HISTB_RAM_BUF_SIZE -
+			  ram->buf_read) % HISTB_RAM_BUF_SIZE;
+
+	*free_descs = HISTB_RAM_DESC_DEPTH - 1 - used_descs;
+	*free_bytes = HISTB_RAM_BUF_SIZE - 1 - used_bytes;
+}
+
+static bool histb_dmx_ram_wait_ready(struct histb_dmx *dmx,
+				     struct histb_ram_port *ram,
+				     unsigned int p, size_t min_bytes)
+{
+	u32 free_descs;
+	size_t free_bytes;
+
+	if (READ_ONCE(dmx->removed) || READ_ONCE(dmx->suspended))
+		return true;
+
+	histb_dmx_ram_reclaim_locked(dmx, ram, p);
+	histb_dmx_ram_free_space_locked(ram, &free_descs, &free_bytes);
+	return free_descs >= 2 && free_bytes >= min_bytes;
+}
+
+static int histb_dmx_mem_write(struct dmx_demux *demux, const char __user *buf,
+			       size_t count)
+{
+	struct dvb_demux *dvbdemux = (struct dvb_demux *)demux;
+	struct histb_dmx_input *input = dvbdemux->priv;
+	struct histb_dmx *dmx = input->dmx;
+	struct histb_ram_port *ram;
+	unsigned int p;
+	size_t written = 0;
+	int ret = 0;
+
+	if (!demux->frontend || demux->frontend->source != DMX_MEMORY_FE)
+		return -EINVAL;
+
+	if (input->ram_port < 0)
+		return input->dmx_sw_write(demux, buf, count);
+
+	if (!count)
+		return 0;
+
+	p = input->ram_port;
+	ram = &dmx->ram_ports[p];
+
+	if (mutex_lock_interruptible(&ram->lock))
+		return -ERESTARTSYS;
+
+	if (READ_ONCE(dmx->removed)) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	if (READ_ONCE(dmx->suspended)) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+	if (!ram->started) {
+		ret = histb_dmx_ram_start_locked(dmx, p);
+		if (ret)
+			goto unlock;
+	}
+
+	while (written < count) {
+		size_t remaining = count - written;
+		size_t min_bytes = min_t(size_t, remaining,
+					 HISTB_TS_PACKET_SIZE);
+		u32 free_descs;
+		size_t free_bytes, contig, chunk;
+		struct histb_ip_desc *desc;
+		u32 w;
+
+		if (READ_ONCE(dmx->removed) || READ_ONCE(dmx->suspended)) {
+			ret = READ_ONCE(dmx->removed) ? -ENODEV : -EAGAIN;
+			break;
+		}
+		histb_dmx_ram_reclaim_locked(dmx, ram, p);
+		histb_dmx_ram_free_space_locked(ram, &free_descs, &free_bytes);
+
+		if (free_descs < 2 || free_bytes < min_bytes) {
+			long wait_ret;
+
+			wait_ret = wait_event_interruptible_timeout(
+				ram->waitq,
+				histb_dmx_ram_wait_ready(dmx, ram, p, min_bytes),
+				msecs_to_jiffies(HISTB_RAM_WRITE_TIMEOUT_MS));
+			if (wait_ret < 0) {
+				ret = wait_ret;
+				break;
+			}
+			if (READ_ONCE(dmx->removed)) {
+				ret = -ENODEV;
+				break;
+			}
+			if (READ_ONCE(dmx->suspended)) {
+				ret = -EAGAIN;
+				break;
+			}
+			histb_dmx_ram_reclaim_locked(dmx, ram, p);
+			histb_dmx_ram_free_space_locked(ram, &free_descs,
+							&free_bytes);
+			if (free_descs < 2 || free_bytes < min_bytes) {
+				ret = -ETIMEDOUT;
+				break;
+			}
+		}
+
+		contig = HISTB_RAM_BUF_SIZE - ram->buf_write;
+		chunk = min3(remaining, free_bytes, (size_t)HISTB_RAM_MAX_CHUNK);
+		chunk = min(chunk, contig);
+
+		if (copy_from_user(ram->buf_cpu + ram->buf_write,
+				   buf + written, chunk)) {
+			ret = -EFAULT;
+			break;
+		}
+
+		/* Submit data descriptor followed by mandatory 0-length sentinel. */
+		w = ram->desc_write;
+		desc = &ram->desc_cpu[w];
+		desc->start_addr = cpu_to_le32(lower_32_bits(ram->buf_dma +
+							     ram->buf_write));
+		desc->buf_len = cpu_to_le32(chunk);
+		desc->data_len = cpu_to_le32(chunk);
+		desc->reserved = 0;
+		ram->buf_write += chunk;
+		if (ram->buf_write >= HISTB_RAM_BUF_SIZE)
+			ram->buf_write = 0;
+		ram->desc_end_off[w] = ram->buf_write;
+		w = (w + 1) % HISTB_RAM_DESC_DEPTH;
+
+		desc = &ram->desc_cpu[w];
+		desc->start_addr = cpu_to_le32(lower_32_bits(ram->buf_dma +
+							     ram->buf_write));
+		desc->buf_len = 0;
+		desc->data_len = 0;
+		desc->reserved = 0;
+		ram->desc_end_off[w] = U32_MAX;
+		w = (w + 1) % HISTB_RAM_DESC_DEPTH;
+
+		ram->desc_write = w;
+		dma_wmb();
+		writel(2, dmx->regs + HISTB_IP_DESC_ADD(p));
+		written += chunk;
+	}
+
+unlock:
+	mutex_unlock(&ram->lock);
+	return written ? (int)written : ret;
+}
+
+static int histb_dmx_connect_frontend(struct dmx_demux *demux,
+				      struct dmx_frontend *frontend)
+{
+	struct dvb_demux *dvbdemux = (struct dvb_demux *)demux;
+	struct histb_dmx_input *input = dvbdemux->priv;
+	struct histb_dmx *dmx = input->dmx;
+	int ret;
+
+	ret = input->dmx_connect_frontend(demux, frontend);
+	if (ret)
+		return ret;
+
+	mutex_lock(&input->lock);
+	input->mem_mode = frontend && frontend->source == DMX_MEMORY_FE;
+	mutex_lock(&dmx->ca_lock);
+	if (!dmx->removed && !READ_ONCE(dmx->suspended)) {
+		histb_dmx_route_input(input);
+		if (input->running)
+			ret = histb_dmx_update_stream_mode_locked(input);
+		if (!ret && input->running && input->mem_mode && input->ram_port >= 0)
+			histb_dmx_ram_set_bp_fq(dmx, input->ram_port, input->fq_id, true);
+	}
+	mutex_unlock(&dmx->ca_lock);
+	mutex_unlock(&input->lock);
+
+	return ret;
+}
+
+static int histb_dmx_disconnect_frontend(struct dmx_demux *demux)
+{
+	struct dvb_demux *dvbdemux = (struct dvb_demux *)demux;
+	struct histb_dmx_input *input = dvbdemux->priv;
+
+	mutex_lock(&input->lock);
+	histb_dmx_stop_ram_input(input);
+	mutex_unlock(&input->lock);
+
+	return input->dmx_disconnect_frontend(demux);
 }
 
 static struct histb_ts_buffer *
@@ -1596,7 +2729,7 @@ static void histb_dmx_set_dummy_sync(struct histb_dmx_input *input,
 	struct histb_dmx *dmx = input->dmx;
 	u32 offset = HISTB_TS_INTERFACE(input->port);
 
-	if (!input->legacy_ts_tuning)
+	if (!input->has_tsi || input->mem_mode || !input->legacy_ts_tuning)
 		return;
 
 	if (enable) {
@@ -1699,8 +2832,12 @@ static void histb_dmx_start_stream(struct histb_dmx_input *input)
 	writel(lower_32_bits(input->oq_dma),
 	       dmx->regs + HISTB_OQ_WORD7(input->oq_id));
 
-	histb_dmx_update_bits(dmx, HISTB_ENA_OQ_SMMU0, bit, 0);
-	writel(bit, dmx->regs + HISTB_CLR_OQ_SMMU0);
+	if (dmx->soc->smmu_v2) {
+		histb_dmx_update_bits(dmx, HISTB_ENA_OQ_SMMU0, bit, bit);
+	} else {
+		histb_dmx_update_bits(dmx, HISTB_ENA_OQ_SMMU0, bit, 0);
+		writel(bit, dmx->regs + HISTB_CLR_OQ_SMMU0);
+	}
 	writel(BIT(input->fq_id), dmx->regs + HISTB_RAW_FQ_CHANNEL0);
 	histb_dmx_update_bits(dmx, HISTB_ENA_FQ_CHANNEL0,
 			      BIT(input->fq_id), BIT(input->fq_id));
@@ -1710,6 +2847,9 @@ static void histb_dmx_start_stream(struct histb_dmx_input *input)
 	histb_dmx_update_bits(dmx, HISTB_FQ_ENABLE0, BIT(input->fq_id),
 			      BIT(input->fq_id));
 	histb_dmx_update_bits(dmx, HISTB_OQ_ENABLE0, bit, bit);
+	if (input->mem_mode && input->ram_port >= 0)
+		histb_dmx_ram_set_bp_fq(dmx, input->ram_port, input->fq_id,
+					true);
 
 	/*
 	 * Enabling FQ/OQ reloads the PID table and resets PID_CTRL.CW_INDEX to
@@ -1729,7 +2869,8 @@ static void histb_dmx_start_stream(struct histb_dmx_input *input)
 			idx = input->ca_pid_slot[ch->pid];
 			slot = idx >= 0 ? input->ca_slot_hw[idx] : -1;
 			if (slot >= 0)
-				histb_dmx_set_channel_ca_locked(input, id, slot);
+				histb_dmx_set_channel_ca_locked(input, id,
+								idx, slot);
 		}
 	}
 
@@ -1905,6 +3046,9 @@ static int histb_dmx_stop_stream(struct histb_dmx_input *input)
 
 	histb_dmx_log_stream_state(input);
 	input->running = false;
+	if (input->ram_port >= 0)
+		histb_dmx_ram_set_bp_fq(dmx, input->ram_port, input->fq_id,
+					false);
 	histb_dmx_set_oq_irq(input, false);
 	histb_dmx_set_dummy_sync(input, false);
 	histb_dmx_update_bits(dmx, HISTB_ENA_FQ_CHANNEL0,
@@ -1946,7 +3090,7 @@ static int histb_dmx_update_stream_mode_locked(struct histb_dmx_input *input)
 	bool select_pid = histb_dmx_select_pid(input);
 	bool descramble = hardware_ca && select_pid;
 
-	if (input->hardware_pid_filtering && hardware_ca && !select_pid)
+	if (histb_dmx_hw_pid_filtering(input) && hardware_ca && !select_pid)
 		return -EBUSY;
 
 	if (!input->running) {
@@ -1993,7 +3137,7 @@ static int histb_dmx_start_feed(struct dvb_demux_feed *feed)
 			ret = -EBUSY;
 		else
 			input->all_pid_count++;
-	} else if (input->hardware_pid_filtering &&
+	} else if (histb_dmx_hw_pid_filtering(input) &&
 		   input->software_feed_count) {
 		if (input->ca_pid_slot[feed->pid] >= 0) {
 			ret = -ENOSPC;
@@ -2002,12 +3146,12 @@ static int histb_dmx_start_feed(struct dvb_demux_feed *feed)
 			input->software_feed_count++;
 		}
 	} else {
-		if (input->hardware_pid_filtering && input->all_pid_count &&
+		if (histb_dmx_hw_pid_filtering(input) && input->all_pid_count &&
 		    input->ca_pid_slot[feed->pid] >= 0)
 			ret = -EBUSY;
 		else
 			ret = histb_dmx_get_channel_locked(input, feed->pid);
-		if (ret == -ENOSPC && input->hardware_pid_filtering &&
+		if (ret == -ENOSPC && histb_dmx_hw_pid_filtering(input) &&
 		    !histb_dmx_uses_hardware_ca_locked(input) &&
 		    input->ca_pid_slot[feed->pid] < 0) {
 			__set_bit(feed->index, input->software_feeds);
@@ -2294,7 +3438,8 @@ static void histb_dmx_partial_work(struct work_struct *work)
 static irqreturn_t histb_dmx_irq(int irq, void *data)
 {
 	struct histb_dmx *dmx = data;
-	unsigned long flags;
+	unsigned long flags, ip_fired;
+	unsigned int port;
 	u32 orphan = 0;
 	bool wake_thread;
 
@@ -2305,11 +3450,17 @@ static irqreturn_t histb_dmx_irq(int irq, void *data)
 	}
 
 	histb_dmx_set_pvr_irq_locked(dmx, false);
+	ip_fired = histb_dmx_capture_ip_locked(dmx);
 	histb_dmx_capture_fq_locked(dmx);
 	histb_dmx_capture_oq_locked(dmx, false, &orphan);
-	wake_thread = dmx->irq_live &&
-		      (dmx->active_oqs || dmx->fq_pending);
+	wake_thread = dmx->irq_pending || dmx->fq_pending ||
+		      (!ip_fired && dmx->active_oqs);
+	if (!wake_thread && (dmx->active_ram_ports || dmx->active_oqs))
+		histb_dmx_set_pvr_irq_locked(dmx, true);
 	spin_unlock_irqrestore(&dmx->reg_lock, flags);
+
+	for_each_set_bit(port, &ip_fired, HISTB_DMX_MAX_RAM_PORTS)
+		wake_up_interruptible(&dmx->ram_ports[port].waitq);
 
 	if (orphan)
 		dev_warn_ratelimited(dmx->dev,
@@ -2325,7 +3476,7 @@ static irqreturn_t histb_dmx_irq_thread(int irq, void *data)
 	unsigned int pass;
 
 	for (pass = 0; pass < HISTB_IRQ_DRAIN_PASSES; pass++) {
-		unsigned long flags;
+		unsigned long flags, ip_fired;
 		unsigned int port;
 		bool last = pass == HISTB_IRQ_DRAIN_PASSES - 1;
 		bool more;
@@ -2359,6 +3510,7 @@ static irqreturn_t histb_dmx_irq_thread(int irq, void *data)
 		}
 
 		spin_lock_irqsave(&dmx->reg_lock, flags);
+		ip_fired = histb_dmx_capture_ip_locked(dmx);
 		histb_dmx_capture_oq_locked(dmx, last, &orphan);
 		/* Leave newly asserted FQ status pending for a clean retrigger. */
 		if (!last)
@@ -2384,17 +3536,20 @@ static irqreturn_t histb_dmx_irq_thread(int irq, void *data)
 		if (last && more) {
 			deferred = dmx->irq_pending & dmx->active_oqs;
 			dmx->irq_pending = 0;
-			if (dmx->irq_live && dmx->active_oqs) {
+			if (dmx->irq_live && (dmx->active_oqs || dmx->active_ram_ports)) {
 				histb_dmx_set_oq_irq_locked(dmx, deferred, deferred);
 				histb_dmx_set_pvr_irq_locked(dmx, true);
 			}
-		} else if (!more) {
-			if (!pending && histb_dmx_irq_owned_locked(dmx))
-				stuck = dmx->irq_live && dmx->active_oqs;
-			else if (dmx->irq_live && dmx->active_oqs)
+		} else if (!more && dmx->irq_live) {
+			stuck = !ip_fired && !pending && !fq_pending &&
+				dmx->active_oqs && histb_dmx_irq_owned_locked(dmx);
+			if (!stuck && (dmx->active_oqs || dmx->active_ram_ports))
 				histb_dmx_set_pvr_irq_locked(dmx, true);
 		}
 		spin_unlock_irqrestore(&dmx->reg_lock, flags);
+
+		for_each_set_bit(port, &ip_fired, HISTB_DMX_MAX_RAM_PORTS)
+			wake_up_interruptible(&dmx->ram_ports[port].waitq);
 
 		if (orphan)
 			dev_warn_ratelimited(dmx->dev,
@@ -2566,6 +3721,18 @@ static int histb_dmx_parse_frontend(struct histb_dmx_input *input,
 
 static void histb_dmx_unregister_input(struct histb_dmx_input *input)
 {
+	struct histb_dmx *dmx = input->dmx;
+
+	if (input->dmxdev_registered) {
+		/* Open DVR files may keep the adapter alive past unbind. */
+		mutex_lock(&input->lock);
+		histb_dmx_stop_ram_input(input);
+		mutex_lock(&dmx->ca_lock);
+		if (input->running)
+			histb_dmx_stop_stream(input);
+		mutex_unlock(&dmx->ca_lock);
+		mutex_unlock(&input->lock);
+	}
 	if (input->frontend_registered) {
 		dvb_unregister_frontend(input->frontend);
 		input->frontend_registered = false;
@@ -2598,7 +3765,7 @@ static int histb_dmx_register_input(struct histb_dmx_input *input)
 	int ret;
 
 	snprintf(input->adapter_name, sizeof(input->adapter_name),
-		 "HiSilicon HiSTB TS input %u", input->port);
+		 "HiSTB %s input %u", input->has_tsi ? "TS" : "RAM", input->port);
 	ret = dvb_register_adapter(&input->adapter, input->adapter_name,
 				   THIS_MODULE, dev, adapter_nr);
 	if (ret < 0)
@@ -2635,19 +3802,21 @@ static int histb_dmx_register_input(struct histb_dmx_input *input)
 		goto error;
 	input->demux_registered = true;
 
-	input->dmxdev.filternum = HISTB_DMX_MAX_FILTERS;
-	input->dmxdev.demux = &input->demux.dmx;
-	ret = dvb_dmxdev_init(&input->dmxdev, &input->adapter);
-	if (ret)
-		goto error;
-	input->dmxdev_registered = true;
+	input->dmx_connect_frontend = input->demux.dmx.connect_frontend;
+	input->dmx_disconnect_frontend = input->demux.dmx.disconnect_frontend;
+	input->dmx_sw_write = input->demux.dmx.write;
+	input->demux.dmx.connect_frontend = histb_dmx_connect_frontend;
+	input->demux.dmx.disconnect_frontend = histb_dmx_disconnect_frontend;
+	input->demux.dmx.write = histb_dmx_mem_write;
 
-	input->hw_frontend.source = DMX_FRONTEND_0;
-	ret = input->demux.dmx.add_frontend(&input->demux.dmx,
-					    &input->hw_frontend);
-	if (ret)
-		goto error;
-	input->hw_frontend_registered = true;
+	if (input->has_tsi) {
+		input->hw_frontend.source = DMX_FRONTEND_0;
+		ret = input->demux.dmx.add_frontend(&input->demux.dmx,
+						    &input->hw_frontend);
+		if (ret)
+			goto error;
+		input->hw_frontend_registered = true;
+	}
 
 	input->mem_frontend.source = DMX_MEMORY_FE;
 	ret = input->demux.dmx.add_frontend(&input->demux.dmx,
@@ -2657,9 +3826,17 @@ static int histb_dmx_register_input(struct histb_dmx_input *input)
 	input->mem_frontend_registered = true;
 
 	ret = input->demux.dmx.connect_frontend(&input->demux.dmx,
-						&input->hw_frontend);
+						input->has_tsi ? &input->hw_frontend :
+								 &input->mem_frontend);
 	if (ret)
 		goto error;
+
+	input->dmxdev.filternum = HISTB_DMX_MAX_FILTERS;
+	input->dmxdev.demux = &input->demux.dmx;
+	ret = dvb_dmxdev_init(&input->dmxdev, &input->adapter);
+	if (ret)
+		goto error;
+	input->dmxdev_registered = true;
 
 	if (input->frontend) {
 		ret = dvb_register_frontend(&input->adapter, input->frontend);
@@ -2679,86 +3856,92 @@ error:
 	return ret;
 }
 
+static int histb_dmx_init_input(struct histb_dmx *dmx, unsigned int port,
+				struct device_node *np)
+{
+	struct histb_dmx_input *input = &dmx->inputs[port];
+	int ret;
+
+	input->dmx = dmx;
+	input->port = port;
+	input->has_tsi = !!np;
+	input->ram_port = port < dmx->soc->ram_port_cnt ? port : -1;
+	input->fq_id = HISTB_FQ_REC_BASE + port;
+	input->oq_id = port;
+	input->rec_id = port;
+	memset(input->ca_pid_slot, -1, sizeof(input->ca_pid_slot));
+	memset(input->ca_slot_hw, -1, sizeof(input->ca_slot_hw));
+	mutex_init(&input->lock);
+
+	if (np) {
+		static const char * const clk_names[] = {
+			"tsi0", "tsi1", "tsi2", "tsi3", "tsi4", "tsi5",
+		};
+
+		ret = histb_dmx_parse_mode(dmx->dev, np, input);
+		if (ret)
+			return ret;
+		ret = histb_dmx_parse_frontend(input, np);
+		if (ret)
+			return ret;
+
+		input->clk = devm_clk_get(dmx->dev, clk_names[port]);
+		if (IS_ERR(input->clk))
+			return dev_err_probe(dmx->dev, PTR_ERR(input->clk),
+					     "failed to get %s clock\n", clk_names[port]);
+		ret = clk_set_phase(input->clk, input->clock_inverted ? 180 : 0);
+		if (ret)
+			return dev_err_probe(dmx->dev, ret,
+					     "failed to set %s phase\n", clk_names[port]);
+	} else {
+		input->mem_mode = true;
+	}
+
+	input->block_count = input->legacy_ts_tuning ?
+		HISTB_TS_LEGACY_BLOCK_COUNT : HISTB_TS_DEFAULT_BLOCK_COUNT;
+	input->fq_depth = input->block_count + 1;
+	input->oq_depth = input->block_count;
+	ret = histb_dmx_alloc_dma(input);
+	if (!ret && input->ram_port >= 0)
+		ret = histb_dmx_alloc_ram_port(dmx, input->ram_port);
+	if (ret)
+		return dev_err_probe(dmx->dev, ret,
+				     "failed to allocate input %u DMA\n", port);
+
+	dmx->input_count++;
+	return 0;
+}
+
 static int histb_dmx_parse_inputs(struct histb_dmx *dmx)
 {
 	struct device *dev = dmx->dev;
 	struct device_node *child;
 
 	for_each_available_child_of_node(dev->of_node, child) {
-		struct histb_dmx_input *input;
-		char clk_name[8];
 		u32 port;
 		int ret;
 
 		ret = of_property_read_u32(child, "reg", &port);
-		if (ret || port >= HISTB_DMX_MAX_INPUTS) {
+		if (ret || port >= dmx->soc->tsi_port_cnt) {
 			ret = dev_err_probe(dev, ret ? ret : -EINVAL,
 					    "%pOF: invalid input number\n", child);
 			of_node_put(child);
 			return ret;
 		}
 
-		input = &dmx->inputs[port];
-		if (input->dmx) {
+		if (dmx->inputs[port].dmx)
 			ret = dev_err_probe(dev, -EINVAL,
-					    "%pOF: duplicate input %u\n",
-					    child, port);
-			of_node_put(child);
-			return ret;
-		}
-
-		input->dmx = dmx;
-		input->port = port;
-		input->fq_id = HISTB_FQ_REC_BASE + port;
-		input->oq_id = port;
-		input->rec_id = port;
-		memset(input->ca_pid_slot, -1, sizeof(input->ca_pid_slot));
-		memset(input->ca_slot_hw, -1, sizeof(input->ca_slot_hw));
-		mutex_init(&input->lock);
-
-		ret = histb_dmx_parse_mode(dev, child, input);
+					    "%pOF: duplicate input %u\n", child, port);
+		else
+			ret = histb_dmx_init_input(dmx, port, child);
 		if (ret) {
 			of_node_put(child);
 			return ret;
 		}
-		ret = histb_dmx_parse_frontend(input, child);
-		if (ret) {
-			of_node_put(child);
-			return ret;
-		}
-
-		snprintf(clk_name, sizeof(clk_name), "tsi%u", port);
-		input->clk = devm_clk_get(dev, clk_name);
-		if (IS_ERR(input->clk)) {
-			ret = dev_err_probe(dev, PTR_ERR(input->clk),
-					    "failed to get %s clock\n", clk_name);
-			of_node_put(child);
-			return ret;
-		}
-
-		ret = clk_set_phase(input->clk,
-				    input->clock_inverted ? 180 : 0);
-		if (ret) {
-			ret = dev_err_probe(dev, ret,
-					    "failed to set %s phase\n", clk_name);
-			of_node_put(child);
-			return ret;
-		}
-
-		ret = histb_dmx_alloc_dma(input);
-		if (ret) {
-			ret = dev_err_probe(dev, ret,
-					    "failed to allocate input %u DMA\n",
-					    port);
-			of_node_put(child);
-			return ret;
-		}
-
-		dmx->input_count++;
 	}
 
 	if (!dmx->input_count)
-		return dev_err_probe(dev, -ENODEV, "no enabled TS inputs\n");
+		return histb_dmx_init_input(dmx, 0, NULL);
 
 	return 0;
 }
@@ -2833,15 +4016,16 @@ static int histb_dmx_hw_initialize(struct histb_dmx *dmx)
 		return ret;
 	dmx->clear_engine_faulted = false;
 
+	histb_dmx_init_smmu_v2(dmx);
+	histb_dmx_init_descrambler(dmx);
 	dmx->ca_info = readl(dmx->regs + HISTB_DMX_CA_INFO0);
-	dmx->normal_csa2 = !(dmx->ca_info &
-				(HISTB_DMX_CA_HARDONLY_CSA2 |
-				 HISTB_DMX_CA_DISABLE_CSA2));
+	dmx->ca_clear_any = histb_dmx_has_clear_ca(dmx);
 
 	for (port = 0; port < HISTB_DMX_MAX_INPUTS; port++) {
 		if (!dmx->inputs[port].dmx)
 			continue;
-		histb_dmx_configure_port(&dmx->inputs[port]);
+		if (dmx->inputs[port].has_tsi)
+			histb_dmx_configure_port(&dmx->inputs[port]);
 		histb_dmx_route_input(&dmx->inputs[port]);
 	}
 
@@ -2859,9 +4043,8 @@ static int histb_dmx_restore_input_locked(struct histb_dmx_input *input)
 
 		if (slot < 0)
 			continue;
-		if (!dmx->normal_csa2)
-			return -EOPNOTSUPP;
-		histb_dmx_clear_cw_locked(dmx, slot);
+		histb_dmx_set_secure_key_locked(dmx, slot, true);
+		histb_dmx_clear_cw_locked(dmx, slot, input->ca_cw_type[index]);
 		histb_dmx_update_bits(dmx, HISTB_DMX_CA_ENTROPY, BIT(slot), 0);
 		histb_dmx_replay_cw_locked(dmx, input, index, slot);
 	}
@@ -2900,6 +4083,7 @@ static int histb_dmx_probe(struct platform_device *pdev)
 
 	kref_init(&dmx->ref);
 	dmx->dev = get_device(dev);
+	dmx->soc = of_device_get_match_data(dev);
 	/* Registered first so every other devres cleanup precedes base put. */
 	ret = devm_add_action_or_reset(dev, histb_dmx_put_context, dmx);
 	if (ret)
@@ -2946,9 +4130,9 @@ static int histb_dmx_probe(struct platform_device *pdev)
 		goto assert_reset;
 	}
 
-	dev_info(dev, "CV200 CA: normal CSA2 clear-CW %s (CA_INFO0=%08x)\n",
-		 dmx->normal_csa2 ? "available" : "unavailable",
-		 dmx->ca_info);
+	dev_info(dev, "clear-key descrambling %s (CA_INFO0=%08x, %s CW regs)\n",
+		 dmx->ca_clear_any ? "available" : "unavailable",
+		 dmx->ca_info, dmx->cw_secure_regs ? "secure" : "non-secure");
 
 	dmx->irq = platform_get_irq(pdev, 0);
 	if (dmx->irq < 0) {
@@ -3006,6 +4190,7 @@ static int __maybe_unused histb_dmx_suspend(struct device *dev)
 	unsigned int port;
 	int ret = 0;
 
+	WRITE_ONCE(dmx->suspended, true);
 	cancel_delayed_work_sync(&dmx->partial_work);
 	histb_dmx_disable_interrupts(dmx);
 	synchronize_irq(dmx->irq);
@@ -3016,6 +4201,7 @@ static int __maybe_unused histb_dmx_suspend(struct device *dev)
 		if (!input->dmx)
 			continue;
 		mutex_lock(&input->lock);
+		histb_dmx_stop_ram_input(input);
 		mutex_lock(&dmx->ca_lock);
 		if (input->running)
 			ret = histb_dmx_stop_stream(input);
@@ -3033,6 +4219,7 @@ static int __maybe_unused histb_dmx_suspend(struct device *dev)
 	return 0;
 
 restore_streams:
+	WRITE_ONCE(dmx->suspended, false);
 	for (port = 0; port < HISTB_DMX_MAX_INPUTS; port++) {
 		struct histb_dmx_input *input = &dmx->inputs[port];
 
@@ -3081,6 +4268,7 @@ static int __maybe_unused histb_dmx_resume(struct device *dev)
 			goto disable_hardware;
 	}
 
+	WRITE_ONCE(dmx->suspended, false);
 	histb_dmx_set_irq_live(dmx, true);
 	schedule_delayed_work(&dmx->partial_work,
 			      msecs_to_jiffies(HISTB_PARTIAL_POLL_MS));
@@ -3115,19 +4303,6 @@ static void histb_dmx_remove(struct platform_device *pdev)
 	histb_dmx_disable_interrupts(dmx);
 	synchronize_irq(dmx->irq);
 
-	for (port = 0; port < HISTB_DMX_MAX_INPUTS; port++) {
-		struct histb_dmx_input *input = &dmx->inputs[port];
-
-		if (!input->dmx)
-			continue;
-		mutex_lock(&input->lock);
-		mutex_lock(&dmx->ca_lock);
-		if (input->running)
-			histb_dmx_stop_stream(input);
-		mutex_unlock(&dmx->ca_lock);
-		mutex_unlock(&input->lock);
-	}
-
 	for (port = 0; port < HISTB_DMX_MAX_INPUTS; port++)
 		if (dmx->inputs[port].dmx)
 			histb_dmx_unregister_input(&dmx->inputs[port]);
@@ -3136,8 +4311,34 @@ static void histb_dmx_remove(struct platform_device *pdev)
 	histb_dmx_disable_clocks(dmx);
 }
 
+/*
+ * Hi3798CV200 (PVR_VERSION 0x20150606) silently ignores clear-key writes for
+ * the SPE_V2 extended modes (0x24 AES_ECB_L, 0x25 AES_CBC_L, 0x26 AES_CTR),
+ * leaving the hardware slot at its previous key/mode even when CA_INFO0 bit 7
+ * (hardonly_ctr_clr) reads 0. Reject clear-key AES-CTR cleanly with
+ * -EOPNOTSUPP rather than corrupting streams with stale slot state.
+ */
+static const struct histb_dmx_soc_data histb_dmx_cv200 = {
+	.raw_dmx_cnt = 7,
+	.tsi_port_cnt = 6,
+	.ram_port_cnt = 4,
+	.ca_slot_cnt = 32,
+	.advca_sip = true,
+	.no_clear_aes_ctr = true,
+};
+
+static const struct histb_dmx_soc_data histb_dmx_mv310 = {
+	.raw_dmx_cnt = 5,
+	.tsi_port_cnt = 4,
+	.ram_port_cnt = 4,
+	.ca_slot_cnt = 16,
+	.smmu_v2 = true,
+};
+
 static const struct of_device_id histb_dmx_of_match[] = {
-	{ .compatible = "hisilicon,hi3798cv200-demux" },
+	{ .compatible = "hisilicon,hi3798cv200-demux", .data = &histb_dmx_cv200 },
+	{ .compatible = "hisilicon,hi3798mv310-demux", .data = &histb_dmx_mv310 },
+	{ .compatible = "goke,gk6323v100c-demux", .data = &histb_dmx_mv310 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, histb_dmx_of_match);
@@ -3153,5 +4354,5 @@ static struct platform_driver histb_dmx_driver = {
 };
 module_platform_driver(histb_dmx_driver);
 
-MODULE_DESCRIPTION("HiSilicon Hi3798CV200 transport stream demultiplexer");
+MODULE_DESCRIPTION("HiSTB transport stream demultiplexer");
 MODULE_LICENSE("GPL");
