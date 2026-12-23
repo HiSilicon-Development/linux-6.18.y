@@ -4,10 +4,7 @@
 $id: http://devicetree.org/schemas/rtc/mstar,msc313-rtc.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Mstar MSC313e RTC
-
-allOf:
-  - $ref: rtc.yaml#
+title: MStar MSC313e and MSO9385 RTC
 
 maintainers:
   - Daniel Palmer <daniel@0x0f.com>
@@ -17,9 +14,18 @@ properties:
   compatible:
     enum:
       - mstar,msc313-rtc
+      - mstar,mso9385-rtc
 
   reg:
-    maxItems: 1
+    minItems: 1
+    items:
+      - description: RTC counter and alarm registers
+      - description: PM crystal input selection register shared by RTC0 and RTC1
+
+  reg-names:
+    items:
+      - const: rtc
+      - const: pm-clock
 
   interrupts:
     maxItems: 1
@@ -34,6 +40,24 @@ required:
   - reg
   - interrupts
   - clocks
+
+allOf:
+  - $ref: rtc.yaml#
+  - if:
+      properties:
+        compatible:
+          const: mstar,mso9385-rtc
+    then:
+      properties:
+        reg:
+          minItems: 2
+      required:
+        - reg-names
+    else:
+      properties:
+        reg:
+          maxItems: 1
+        reg-names: false
 
 additionalProperties: false
 

@@ -2096,11 +2096,11 @@ config RTC_DRV_WILCO_EC
 	  be named "rtc_wilco_ec".
 
 config RTC_DRV_MSC313
-	tristate "MStar MSC313 RTC"
-        depends on ARCH_MSTARV7 || COMPILE_TEST
+	tristate "MStar MSC313 and MSO9385 RTC"
+	depends on ARCH_MSTARV7 || ARCH_MSTAR || COMPILE_TEST
 	help
-	  If you say yes here you get support for the Mstar MSC313e On-Chip
-	  Real Time Clock.
+	  Enable support for the on-chip real-time clock on MStar MSC313e
+	  and MSO9385 SoCs.
 
 	  This driver can also be built as a module, if so, the module
 	  will be called "rtc-msc313".
