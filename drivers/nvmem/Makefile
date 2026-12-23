@@ -94,3 +94,5 @@ obj-$(CONFIG_NVMEM_ZYNQMP)		+= nvmem_zynqmp_nvmem.o
 nvmem_zynqmp_nvmem-y			:= zynqmp_nvmem.o
 obj-$(CONFIG_NVMEM_QORIQ_EFUSE)		+= nvmem-qoriq-efuse.o
 nvmem-qoriq-efuse-y			:= qoriq-efuse.o
+obj-$(CONFIG_NVMEM_MSTAR_MSO9385_EFUSE)	+= nvmem-mstar-mso9385-efuse.o
+nvmem-mstar-mso9385-efuse-y		:= mstar-mso9385-efuse.o

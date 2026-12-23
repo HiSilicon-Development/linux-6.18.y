@@ -479,7 +479,18 @@ config NVMEM_QORIQ_EFUSE
 	  series SoC's. This includes secure boot settings, the globally unique
 	  NXP ID 'FUIDR' and the OEM unique ID 'OUIDR'.
 
-	  This driver can also be built as a module. If so, the module
-	  will be called nvmem_qoriq_efuse.
+	  This driver can also be built as a module. If so, the module will
+	  be called nvmem_qoriq_efuse.
+
+config NVMEM_MSTAR_MSO9385_EFUSE
+	tristate "MStar MSO9385 read-only PM eFuse calibration"
+	depends on ARCH_MSTAR || COMPILE_TEST
+	depends on OF && HAS_IOMEM
+	help
+	  Read the AVS calibration word from the MSO9385 PM eFuse.
+	  Other eFuse contents and CA OTP are not exposed.
+
+	  This driver can also be built as a module. If so, the module will
+	  be called nvmem-mstar-mso9385-efuse.
 
 endif

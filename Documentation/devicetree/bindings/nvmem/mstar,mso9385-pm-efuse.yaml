@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/nvmem/mstar,mso9385-pm-efuse.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: MStar MSO9385 PM eFuse calibration
+
+maintainers:
+  - Daniel Palmer <daniel@0x0f.com>
+
+allOf:
+  - $ref: nvmem.yaml#
+
+properties:
+  compatible:
+    const: mstar,mso9385-pm-efuse
+
+  reg:
+    maxItems: 1
+
+  nvmem-layout:
+    $ref: layouts/fixed-layout.yaml#
+
+required:
+  - compatible
+  - reg
+  - nvmem-layout
+
+unevaluatedProperties: false
