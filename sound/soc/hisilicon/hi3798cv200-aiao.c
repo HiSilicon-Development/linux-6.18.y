@@ -16,8 +16,9 @@
  *           (AC-3/DTS) bursts pass through bit-exact: the TX DSP is
  *           bypassed and the encoder is switched to compressed mode.
  *
- * The driver shares its DMA bookkeeping across the independent banks, so
- * only one PCM can be open at a time. IEC958 defaults apply at prepare.
+ * Each DAI owns independent DMA bookkeeping and hardware TX bank state so
+ * Analog, HDMI, and S/PDIF streams can play concurrently. IEC958 defaults
+ * apply at prepare.
  */
 
 #include <linux/bitfield.h>
@@ -40,6 +41,7 @@
 #include <sound/pcm_iec958.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
+#include <sound/tlv.h>
 
 #define AIAO_INT_ENA			0x0000
 #define AIAO_INT_STATUS			0x0004
@@ -124,6 +126,11 @@
 #define AIAO_BUFFER_PTR_MASK		GENMASK(23, 0)
 #define AIAO_BUFFER_BYTES_MAX		(256 * 1024)
 #define AIAO_IRQ_ACK_RETRIES		4
+#define AIAO_NUM_DAIS			3
+#define AIAO_VOL_0DB			0x79
+#define AIAO_VOL_MAX			0x7f
+
+static const DECLARE_TLV_DB_SCALE(aiao_vol_tlv, -12100, 100, 1);
 
 #define AIAO_RATES (SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_11025 | \
 		    SNDRV_PCM_RATE_12000 | SNDRV_PCM_RATE_16000 | \
@@ -161,35 +168,21 @@ struct aiao_tx_config {
 	unsigned int frame_bytes;
 };
 
-struct hi3798cv200_aiao {
-	struct device *dev;
-	void __iomem *base;
-	struct clk *bus_clk;
-	struct clk *mclk;
-	unsigned long mclk_rate;
-	struct reset_control *reset;
+struct hi3798cv200_aiao;
+
+struct aiao_stream {
+	struct hi3798cv200_aiao *aiao;
+	unsigned int dai_id;
+	unsigned int tx_channel;
+	bool hdmi_stream;
+	bool spdif_stream;
 	struct snd_pcm_substream __rcu *substream;
-	/* Serializes top-level and channel register read-modify-write cycles. */
-	spinlock_t reg_lock;
 	struct aiao_tx_config config;
 	u32 last_pos;
 	int stop_error;
 	bool prepared;
-	/* IRQF_SHARED handlers must not touch a controller with gated clocks. */
-	bool powered;
-	/* Selected by the board's audio routing. */
-	unsigned int tx_channel;
-	unsigned int analog_tx_channel;
-	bool hdmi_stream;
-	unsigned int hdmi_tx_channel;
-	unsigned int spdif_tx_channel;
-	unsigned int spdif_pad;
-	unsigned int spdif_top_irq_base;
-	bool spdif_stream;
-	/* ALSA "IEC958 Playback Default" AES0..AES3 bytes. */
-	u8 iec958[4];
-	int irq;
 	atomic_t opened;
+	u8 volume;
 	/* Only six-channel streams need a padded hardware ring. The public
 	 * mmap ring remains six-channel; ack publishes each frame once.
 	 */
@@ -197,6 +190,29 @@ struct hi3798cv200_aiao {
 	dma_addr_t packed_addr;
 	size_t packed_bytes;
 	snd_pcm_uframes_t packed_appl;
+};
+
+struct hi3798cv200_aiao {
+	struct device *dev;
+	void __iomem *base;
+	struct clk *bus_clk;
+	struct clk *mclk;
+	unsigned long mclk_rate;
+	struct reset_control *reset;
+	/* Serializes top-level and channel register read-modify-write cycles. */
+	spinlock_t reg_lock;
+	/* IRQF_SHARED handlers must not touch a controller with gated clocks. */
+	bool powered;
+	/* Selected by the board's audio routing. */
+	unsigned int analog_tx_channel;
+	unsigned int hdmi_tx_channel;
+	unsigned int spdif_tx_channel;
+	unsigned int spdif_pad;
+	unsigned int spdif_top_irq_base;
+	/* ALSA "IEC958 Playback Default" AES0..AES3 bytes. */
+	u8 iec958[4];
+	int irq;
+	struct aiao_stream streams[AIAO_NUM_DAIS];
 };
 
 static inline u32 aiao_bank_base(unsigned int channel, bool spdif)
@@ -216,14 +232,14 @@ static inline u32 aiao_encoder_base(unsigned int channel)
 	return AIAO_SPDIFER_BASE + AIAO_SPDIFER_STRIDE * channel;
 }
 
-static inline u32 aiao_tx_reg(const struct hi3798cv200_aiao *aiao, u32 reg)
+static inline u32 aiao_stream_reg(const struct aiao_stream *stream, u32 reg)
 {
-	return aiao_bank_base(aiao->tx_channel, aiao->spdif_stream) + reg;
+	return aiao_bank_base(stream->tx_channel, stream->spdif_stream) + reg;
 }
 
-static inline u32 aiao_tx_crg_reg(const struct hi3798cv200_aiao *aiao, u32 reg)
+static inline u32 aiao_stream_crg_reg(const struct aiao_stream *stream, u32 reg)
 {
-	return aiao_crg_base(aiao->tx_channel, aiao->spdif_stream) + reg;
+	return aiao_crg_base(stream->tx_channel, stream->spdif_stream) + reg;
 }
 
 static inline u32 aiao_cfg_reg(const struct aiao_tx_config *config, u32 reg)
@@ -236,10 +252,20 @@ static inline u32 aiao_cfg_crg_reg(const struct aiao_tx_config *config, u32 reg)
 	return aiao_crg_base(config->channel, config->spdif) + reg;
 }
 
-static inline u32 aiao_tx_top_irq(const struct hi3798cv200_aiao *aiao)
+static inline u32 aiao_stream_top_irq(const struct aiao_stream *stream)
 {
-	return BIT((aiao->spdif_stream ? aiao->spdif_top_irq_base : 16) +
-		   aiao->tx_channel);
+	return BIT((stream->spdif_stream ? stream->aiao->spdif_top_irq_base : 16) +
+		   stream->tx_channel);
+}
+
+static struct aiao_stream *
+aiao_substream_to_stream(struct hi3798cv200_aiao *aiao,
+			 struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	unsigned int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
+
+	return id < AIAO_NUM_DAIS ? &aiao->streams[id] : NULL;
 }
 
 static const struct snd_pcm_hardware hi3798cv200_aiao_pcm_hardware = {
@@ -390,19 +416,19 @@ static void aiao_build_cs(struct hi3798cv200_aiao *aiao,
 		aiao_orig_fs_code(config->rate);
 }
 
-static u32 aiao_dsp_ctrl_value(const struct aiao_tx_config *config)
+static u32 aiao_dsp_ctrl_value(const struct aiao_tx_config *config, u8 volume)
 {
 	/* A compressed burst must reach the encoder untouched, and the HDMI
-	 * transmitter must see IEC 61937 preambles bit-exact.  Both therefore
-	 * bypass the volume/fade block.  LPCM keeps the vendor's fade-in/out
-	 * and 0 dB setting.
+	 * transmitter must see IEC 61937 preambles bit-exact at unity gain
+	 * (0 dB = 0x79).  Adjusting HDMI volume away from 0 dB engages the
+	 * hardware digital volume block for LPCM.
 	 */
 	if ((config->spdif && (config->cs[0] & IEC958_AES0_NONAUDIO)) ||
-	    config->hdmi_bypass)
+	    (config->hdmi_bypass && volume == AIAO_VOL_0DB))
 		return AIAO_TX_BYPASS;
 
 	return AIAO_TX_MUTE_FADE |
-	       FIELD_PREP(AIAO_TX_VOLUME_MASK, 0x79) |
+	       FIELD_PREP(AIAO_TX_VOLUME_MASK, volume) |
 	       FIELD_PREP(AIAO_TX_FADE_IN_MASK, 4) |
 	       FIELD_PREP(AIAO_TX_FADE_OUT_MASK, 3);
 }
@@ -425,14 +451,15 @@ static void aiao_program_cs(struct hi3798cv200_aiao *aiao,
 		   AIAO_SPDIF_MODE_COMPRESSED : AIAO_SPDIF_MODE_PCM);
 }
 
-static void aiao_restore_tx_config(struct hi3798cv200_aiao *aiao)
+static void aiao_restore_stream_config(struct aiao_stream *stream)
 {
-	const struct aiao_tx_config *config = &aiao->config;
+	struct hi3798cv200_aiao *aiao = stream->aiao;
+	const struct aiao_tx_config *config = &stream->config;
 
 	if (!config->valid)
 		return;
 
-	/* Replay only the owner of hw_params, never another DAI's TX bank. */
+	/* Replay only this stream's TX bank. */
 	aiao_write(aiao, aiao_cfg_reg(config, AIAO_TX_INT_ENA), 0);
 	aiao_write(aiao, aiao_cfg_reg(config, AIAO_TX_INT_CLR), AIAO_TX_INT_ALL);
 	aiao_write(aiao, aiao_cfg_crg_reg(config, AIAO_CRG_CFG1), 0);
@@ -479,16 +506,17 @@ static void aiao_restore_tx_config(struct hi3798cv200_aiao *aiao)
 	}
 }
 
-static int aiao_stop_tx(struct hi3798cv200_aiao *aiao)
+static int aiao_stop_stream(struct aiao_stream *stream)
 {
+	struct hi3798cv200_aiao *aiao = stream->aiao;
 	u32 val, trans_size;
 	int ret = 0;
-	const u32 tx_dsp = aiao_tx_reg(aiao, AIAO_TX_DSP_CTRL);
-	const u32 tx_rptr = aiao_tx_reg(aiao, AIAO_TX_BUF_RPTR);
-	const u32 tx_trans = aiao_tx_reg(aiao, AIAO_TX_TRANS_SIZE);
-	const u32 tx_int_ena = aiao_tx_reg(aiao, AIAO_TX_INT_ENA);
-	const u32 tx_int_clr = aiao_tx_reg(aiao, AIAO_TX_INT_CLR);
-	const u32 top_irq = aiao_tx_top_irq(aiao);
+	const u32 tx_dsp = aiao_stream_reg(stream, AIAO_TX_DSP_CTRL);
+	const u32 tx_rptr = aiao_stream_reg(stream, AIAO_TX_BUF_RPTR);
+	const u32 tx_trans = aiao_stream_reg(stream, AIAO_TX_TRANS_SIZE);
+	const u32 tx_int_ena = aiao_stream_reg(stream, AIAO_TX_INT_ENA);
+	const u32 tx_int_clr = aiao_stream_reg(stream, AIAO_TX_INT_CLR);
+	const u32 top_irq = aiao_stream_top_irq(stream);
 
 	if (!READ_ONCE(aiao->powered))
 		return 0;
@@ -498,10 +526,10 @@ static int aiao_stop_tx(struct hi3798cv200_aiao *aiao)
 	aiao_update_bits(aiao, AIAO_INT_ENA, top_irq, 0);
 	trans_size = aiao_read(aiao, tx_trans);
 	val = aiao_read(aiao, tx_dsp);
-	if ((val & AIAO_TX_ENABLE) || aiao->stop_error) {
+	if ((val & AIAO_TX_ENABLE) || stream->stop_error) {
 		if (val & AIAO_TX_ENABLE) {
 			aiao_update_bits(aiao, tx_dsp, AIAO_TX_ENABLE, 0);
-			aiao->last_pos = aiao_read(aiao, tx_rptr) &
+			stream->last_pos = aiao_read(aiao, tx_rptr) &
 				AIAO_BUFFER_PTR_MASK;
 		}
 		aiao_write(aiao, tx_trans, 1);
@@ -511,16 +539,17 @@ static int aiao_stop_tx(struct hi3798cv200_aiao *aiao)
 						val & AIAO_TX_DISABLE_DONE, 10, 1000);
 		if (ret)
 			dev_warn_ratelimited(aiao->dev,
-					     "AIAO TX%u stop timed out\n", aiao->tx_channel);
+					     "AIAO TX%u stop timed out\n",
+					     stream->tx_channel);
 		if (!ret)
-			aiao_write(aiao, tx_rptr, aiao->last_pos);
+			aiao_write(aiao, tx_rptr, stream->last_pos);
 		if (trans_size)
 			aiao_write(aiao, tx_trans, trans_size);
 	}
 
 	aiao_write(aiao, tx_int_clr, AIAO_TX_INT_ALL);
-	if (aiao->spdif_stream) {
-		u32 enc = aiao_encoder_base(aiao->tx_channel);
+	if (stream->spdif_stream) {
+		u32 enc = aiao_encoder_base(stream->tx_channel);
 
 		/* Vendor stop sequence: restore channel numbers, then gate the
 		 * biphase encoder so the pad goes idle instead of emitting the
@@ -531,10 +560,10 @@ static int aiao_stop_tx(struct hi3798cv200_aiao *aiao)
 		aiao_update_bits(aiao, AIAO_SPDIF_TX_MUX,
 				 BIT(8 * aiao->spdif_pad + 3), 0);
 	}
-	rcu_assign_pointer(aiao->substream, NULL);
-	aiao->stop_error = ret;
+	rcu_assign_pointer(stream->substream, NULL);
+	stream->stop_error = ret;
 	if (ret)
-		aiao->prepared = false;
+		stream->prepared = false;
 	return ret;
 }
 
@@ -542,8 +571,13 @@ static int hi3798cv200_aiao_open(struct snd_soc_component *component,
 				 struct snd_pcm_substream *substream)
 {
 	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
+	struct aiao_stream *stream = aiao_substream_to_stream(aiao, substream);
 	struct snd_pcm_runtime *runtime = substream->runtime;
+	unsigned int i;
 	int ret;
+
+	if (!stream)
+		return -EINVAL;
 
 	snd_soc_set_runtime_hwparams(substream,
 				     &hi3798cv200_aiao_pcm_hardware);
@@ -570,9 +604,21 @@ static int hi3798cv200_aiao_open(struct snd_soc_component *component,
 	ret = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
 	if (ret < 0)
 		return ret;
-	/* Constraint refinement can return positive success; always claim DMA. */
-	if (atomic_cmpxchg(&aiao->opened, 0, 1))
+	if (atomic_cmpxchg(&stream->opened, 0, 1))
 		return -EBUSY;
+	/* Reject concurrent open only if two DAIs map to the same HW bank. */
+	for (i = 0; i < AIAO_NUM_DAIS; i++) {
+		struct aiao_stream *other = &aiao->streams[i];
+
+		if (other == stream)
+			continue;
+		if (other->spdif_stream == stream->spdif_stream &&
+		    other->tx_channel == stream->tx_channel &&
+		    atomic_read(&other->opened)) {
+			atomic_set(&stream->opened, 0);
+			return -EBUSY;
+		}
+	}
 	return 0;
 }
 
@@ -580,9 +626,11 @@ static int hi3798cv200_aiao_close(struct snd_soc_component *component,
 				  struct snd_pcm_substream *substream)
 {
 	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
+	struct aiao_stream *stream = aiao_substream_to_stream(aiao, substream);
 
 	synchronize_rcu();
-	atomic_set(&aiao->opened, 0);
+	if (stream)
+		atomic_set(&stream->opened, 0);
 	return 0;
 }
 
@@ -621,8 +669,9 @@ static int hi3798cv200_aiao_hw_params(struct snd_soc_component *component,
 				      struct snd_pcm_hw_params *params)
 {
 	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
+	struct aiao_stream *stream = aiao_substream_to_stream(aiao, substream);
 	struct snd_pcm_runtime *runtime = substream->runtime;
-	struct aiao_tx_config *config = &aiao->config;
+	struct aiao_tx_config *config;
 	u32 precision, if_attr, crg1;
 	size_t buffer_bytes = params_buffer_bytes(params);
 	size_t period_bytes = params_period_bytes(params);
@@ -630,17 +679,21 @@ static int hi3798cv200_aiao_hw_params(struct snd_soc_component *component,
 	unsigned int sample_bytes = snd_pcm_format_physical_width(params_format(params)) / 8;
 	unsigned int hw_channels = channels == 6 ? 8 : channels;
 	dma_addr_t dma_addr = runtime->dma_addr;
-	bool spdif = aiao->spdif_stream;
+	bool spdif;
 	unsigned long flags;
 	int ret;
+
+	if (!stream)
+		return -EINVAL;
+	config = &stream->config;
+	spdif = stream->spdif_stream;
 
 	if (!READ_ONCE(aiao->powered))
 		return -ESTRPIPE;
 	if (spdif && channels != 2)
 		return -EINVAL;
 	if (!spdif && channels != 2 &&
-	    (!aiao->hdmi_stream || aiao->hdmi_tx_channel != 3 ||
-	     (channels != 6 && channels != 8)))
+	    (!stream->hdmi_stream || (channels != 6 && channels != 8)))
 		return -EINVAL;
 	if (!IS_ALIGNED(runtime->dma_addr, AIAO_BUFFER_ALIGN) ||
 	    upper_32_bits(runtime->dma_addr))
@@ -656,28 +709,28 @@ static int hi3798cv200_aiao_hw_params(struct snd_soc_component *component,
 	default:
 		return -EINVAL;
 	}
-	ret = aiao_stop_tx(aiao);
+	ret = aiao_stop_stream(stream);
 	if (ret)
 		return ret;
-	aiao->prepared = false;
+	stream->prepared = false;
 	config->valid = false;
 	/* hw_params may be repeated without hw_free. Never leave an old
 	 * six-channel bounce buffer live after switching back to direct DMA.
 	 */
-	if (aiao->packed_area) {
-		dma_free_coherent(aiao->dev, aiao->packed_bytes,
-				  aiao->packed_area, aiao->packed_addr);
-		aiao->packed_area = NULL;
+	if (stream->packed_area) {
+		dma_free_coherent(aiao->dev, stream->packed_bytes,
+				  stream->packed_area, stream->packed_addr);
+		stream->packed_area = NULL;
 	}
 	if (channels == 6) {
 		buffer_bytes = params_buffer_size(params) * 8 * sample_bytes;
 		period_bytes = params_period_size(params) * 8 * sample_bytes;
-		aiao->packed_area = dma_alloc_coherent(aiao->dev, buffer_bytes,
-						      &aiao->packed_addr, GFP_KERNEL);
-		if (!aiao->packed_area)
+		stream->packed_area = dma_alloc_coherent(aiao->dev, buffer_bytes,
+							 &stream->packed_addr, GFP_KERNEL);
+		if (!stream->packed_area)
 			return -ENOMEM;
-		aiao->packed_bytes = buffer_bytes;
-		dma_addr = aiao->packed_addr;
+		stream->packed_bytes = buffer_bytes;
+		dma_addr = stream->packed_addr;
 	}
 
 	if (spdif) {
@@ -693,7 +746,7 @@ static int hi3798cv200_aiao_hw_params(struct snd_soc_component *component,
 	} else {
 		if_attr = FIELD_PREP(AIAO_TX_PRECISION_MASK, precision) |
 			  FIELD_PREP(AIAO_TX_CHANNELS_MASK, hw_channels == 8 ? 3 : 1) |
-			  FIELD_PREP(AIAO_TX_SOURCE_MASK, aiao->tx_channel) |
+			  FIELD_PREP(AIAO_TX_SOURCE_MASK, stream->tx_channel) |
 			  FIELD_PREP(AIAO_TX_SD0_MASK, 0) |
 			  FIELD_PREP(AIAO_TX_SD1_MASK, 1) |
 			  FIELD_PREP(AIAO_TX_SD2_MASK, 2) |
@@ -711,29 +764,28 @@ static int hi3798cv200_aiao_hw_params(struct snd_soc_component *component,
 	config->dma_addr = lower_32_bits(dma_addr);
 	config->buffer_bytes = buffer_bytes;
 	config->period_bytes = period_bytes;
-	config->channel = aiao->tx_channel;
+	config->channel = stream->tx_channel;
 	config->spdif_pad = aiao->spdif_pad;
 	config->rate = params_rate(params);
 	config->sample_bits = precision == 1 ? 16 : 24;
 	config->spdif = spdif;
 	config->frame_bytes = hw_channels * sample_bytes;
-	config->hdmi_bypass = !spdif && aiao->hdmi_stream &&
-			      aiao->hdmi_tx_channel == 3;
+	config->hdmi_bypass = !spdif && stream->hdmi_stream;
 	if (spdif) {
 		spin_lock_irqsave(&aiao->reg_lock, flags);
 		aiao_build_cs(aiao, config, config->cs);
 		spin_unlock_irqrestore(&aiao->reg_lock, flags);
 	}
-	config->dsp_ctrl = aiao_dsp_ctrl_value(config);
+	config->dsp_ctrl = aiao_dsp_ctrl_value(config, READ_ONCE(stream->volume));
 	config->valid = true;
 
-	aiao->prepared = false;
-	aiao->last_pos = 0;
-	aiao_restore_tx_config(aiao);
+	stream->prepared = false;
+	stream->last_pos = 0;
+	aiao_restore_stream_config(stream);
 
-	dev_dbg(aiao->dev, "AIAO TX%u%s: %u Hz, %u significant bits%s\n",
-		aiao->tx_channel, spdif ? " (S/PDIF)" : "",
-		params_rate(params), precision == 1 ? 16 : 24,
+	dev_dbg(aiao->dev, "AIAO TX%u%s: %u Hz, %u ch, %u significant bits%s\n",
+		stream->tx_channel, spdif ? " (S/PDIF)" : "",
+		params_rate(params), channels, precision == 1 ? 16 : 24,
 		config->cs[0] & IEC958_AES0_NONAUDIO ? ", non-audio" : "");
 	return 0;
 }
@@ -742,24 +794,28 @@ static int hi3798cv200_aiao_hw_free(struct snd_soc_component *component,
 				    struct snd_pcm_substream *substream)
 {
 	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
+	struct aiao_stream *stream = aiao_substream_to_stream(aiao, substream);
 	int ret;
 
-	ret = aiao_stop_tx(aiao);
+	if (!stream)
+		return -EINVAL;
+
+	ret = aiao_stop_stream(stream);
 	if (ret)
 		return ret;
-	aiao->prepared = false;
-	aiao->config.valid = false;
-	if (aiao->packed_area) {
-		dma_free_coherent(aiao->dev, aiao->packed_bytes,
-				  aiao->packed_area, aiao->packed_addr);
-		aiao->packed_area = NULL;
+	stream->prepared = false;
+	stream->config.valid = false;
+	if (stream->packed_area) {
+		dma_free_coherent(aiao->dev, stream->packed_bytes,
+				  stream->packed_area, stream->packed_addr);
+		stream->packed_area = NULL;
 	}
 	if (READ_ONCE(aiao->powered)) {
-		aiao_write(aiao, aiao_tx_crg_reg(aiao, AIAO_CRG_CFG1), 0);
-		aiao_write(aiao, aiao_tx_reg(aiao, AIAO_TX_BUF_ADDR), 0);
-		aiao_write(aiao, aiao_tx_reg(aiao, AIAO_TX_BUF_SIZE), 0);
-		if (aiao->spdif_stream)
-			aiao_write(aiao, aiao_encoder_base(aiao->tx_channel) +
+		aiao_write(aiao, aiao_stream_crg_reg(stream, AIAO_CRG_CFG1), 0);
+		aiao_write(aiao, aiao_stream_reg(stream, AIAO_TX_BUF_ADDR), 0);
+		aiao_write(aiao, aiao_stream_reg(stream, AIAO_TX_BUF_SIZE), 0);
+		if (stream->spdif_stream)
+			aiao_write(aiao, aiao_encoder_base(stream->tx_channel) +
 				   AIAO_SPDIF_CTRL, 0);
 	}
 	return ret;
@@ -769,31 +825,36 @@ static int hi3798cv200_aiao_prepare(struct snd_soc_component *component,
 				    struct snd_pcm_substream *substream)
 {
 	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
+	struct aiao_stream *stream = aiao_substream_to_stream(aiao, substream);
 	unsigned long flags;
 	int ret;
 
+	if (!stream)
+		return -EINVAL;
 	if (!READ_ONCE(aiao->powered))
 		return -ESTRPIPE;
-	if (!aiao->config.valid)
+	if (!stream->config.valid)
 		return -EINVAL;
 
-	ret = aiao_stop_tx(aiao);
+	ret = aiao_stop_stream(stream);
 	if (ret)
 		return ret;
-	if (aiao->config.spdif) {
+	if (stream->config.spdif) {
 		/* Apply defaults only at prepare, never mid-burst or while paused. */
 		spin_lock_irqsave(&aiao->reg_lock, flags);
-		aiao_build_cs(aiao, &aiao->config, aiao->config.cs);
+		aiao_build_cs(aiao, &stream->config, stream->config.cs);
 		spin_unlock_irqrestore(&aiao->reg_lock, flags);
-		aiao->config.dsp_ctrl = aiao_dsp_ctrl_value(&aiao->config);
-		aiao_program_cs(aiao, &aiao->config, aiao->config.cs);
+		aiao_program_cs(aiao, &stream->config, stream->config.cs);
 	}
-	aiao_write(aiao, aiao_tx_reg(aiao, AIAO_TX_DSP_CTRL), aiao->config.dsp_ctrl);
-	aiao_write(aiao, aiao_tx_reg(aiao, AIAO_TX_BUF_WPTR), 0);
-	aiao_write(aiao, aiao_tx_reg(aiao, AIAO_TX_BUF_RPTR), 0);
-	aiao->last_pos = 0;
-	aiao->packed_appl = 0;
-	aiao->prepared = true;
+	stream->config.dsp_ctrl = aiao_dsp_ctrl_value(&stream->config,
+						      READ_ONCE(stream->volume));
+	aiao_write(aiao, aiao_stream_reg(stream, AIAO_TX_DSP_CTRL),
+		   stream->config.dsp_ctrl);
+	aiao_write(aiao, aiao_stream_reg(stream, AIAO_TX_BUF_WPTR), 0);
+	aiao_write(aiao, aiao_stream_reg(stream, AIAO_TX_BUF_RPTR), 0);
+	stream->last_pos = 0;
+	stream->packed_appl = 0;
+	stream->prepared = true;
 	return 0;
 }
 
@@ -802,25 +863,30 @@ static int hi3798cv200_aiao_trigger(struct snd_soc_component *component,
 				    int cmd)
 {
 	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
-	u32 tx_int_clr = aiao_tx_reg(aiao, AIAO_TX_INT_CLR);
-	u32 tx_int_ena = aiao_tx_reg(aiao, AIAO_TX_INT_ENA);
-	u32 tx_dsp = aiao_tx_reg(aiao, AIAO_TX_DSP_CTRL);
-	u32 top_irq = aiao_tx_top_irq(aiao);
+	struct aiao_stream *stream = aiao_substream_to_stream(aiao, substream);
+	u32 tx_int_clr, tx_int_ena, tx_dsp, top_irq;
+
+	if (!stream)
+		return -EINVAL;
+	tx_int_clr = aiao_stream_reg(stream, AIAO_TX_INT_CLR);
+	tx_int_ena = aiao_stream_reg(stream, AIAO_TX_INT_ENA);
+	tx_dsp = aiao_stream_reg(stream, AIAO_TX_DSP_CTRL);
+	top_irq = aiao_stream_top_irq(stream);
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		if (!READ_ONCE(aiao->powered) || !aiao->prepared)
+		if (!READ_ONCE(aiao->powered) || !stream->prepared)
 			return -ESTRPIPE;
-		rcu_assign_pointer(aiao->substream, substream);
+		rcu_assign_pointer(stream->substream, substream);
 		aiao_write(aiao, tx_int_clr, AIAO_TX_INT_ALL);
 		aiao_write(aiao, tx_int_ena,
 			   AIAO_TX_INT_PERIOD | AIAO_TX_INT_EMPTY);
 		aiao_update_bits(aiao, AIAO_INT_ENA, top_irq, top_irq);
 		dma_wmb();
 		aiao_update_bits(aiao, tx_dsp, AIAO_TX_ENABLE, AIAO_TX_ENABLE);
-		if (aiao->spdif_stream) {
-			u32 enc = aiao_encoder_base(aiao->tx_channel);
+		if (stream->spdif_stream) {
+			u32 enc = aiao_encoder_base(stream->tx_channel);
 			u32 pad_enable = BIT(8 * aiao->spdif_pad + 3);
 
 			/* Vendor AIAO_HW_SetStart SPDIF branch: channel
@@ -828,7 +894,7 @@ static int hi3798cv200_aiao_trigger(struct snd_soc_component *component,
 			 * biphase encoder is released.
 			 */
 			aiao_write(aiao, enc + AIAO_SPDIF_CS3,
-				   aiao_cs3_value(aiao->config.cs));
+				   aiao_cs3_value(stream->config.cs));
 			aiao_update_bits(aiao, AIAO_SPDIF_TX_MUX,
 					 pad_enable, pad_enable);
 			aiao_write(aiao, enc + AIAO_SPDIF_CTRL, AIAO_SPDIF_EN);
@@ -840,12 +906,12 @@ static int hi3798cv200_aiao_trigger(struct snd_soc_component *component,
 		return -ENOSYS;
 
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		aiao->prepared = false;
-		return aiao_stop_tx(aiao);
+		stream->prepared = false;
+		return aiao_stop_stream(stream);
 
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		return aiao_stop_tx(aiao);
+		return aiao_stop_stream(stream);
 
 	default:
 		return -EINVAL;
@@ -853,14 +919,14 @@ static int hi3798cv200_aiao_trigger(struct snd_soc_component *component,
 }
 
 /* Both PCM callbacks run with the ALSA stream lock held. */
-static int hi3798cv200_aiao_publish(struct snd_soc_component *component,
-					struct snd_pcm_substream *substream,
-					u32 rptr)
+static int hi3798cv200_aiao_publish(struct aiao_stream *stream,
+				    struct snd_pcm_substream *substream,
+				    u32 rptr)
 {
-	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
+	struct hi3798cv200_aiao *aiao = stream->aiao;
 	struct snd_pcm_runtime *runtime = substream->runtime;
-	size_t buffer_bytes = aiao->config.buffer_bytes;
-	unsigned int stride = aiao->config.frame_bytes;
+	size_t buffer_bytes = stream->config.buffer_bytes;
+	unsigned int stride = stream->config.frame_bytes;
 	snd_pcm_sframes_t queued_frames;
 	size_t hw_pos, advanced, queued_bytes, pos;
 
@@ -872,8 +938,8 @@ static int hi3798cv200_aiao_publish(struct snd_soc_component *component,
 	 * six-channel frames; a pointer-only update must not expose an
 	 * application pointer that has not yet reached the physical ring.
 	 */
-	if (aiao->packed_area &&
-	    READ_ONCE(runtime->control->appl_ptr) != aiao->packed_appl)
+	if (stream->packed_area &&
+	    READ_ONCE(runtime->control->appl_ptr) != stream->packed_appl)
 		return 0;
 	hw_pos = (READ_ONCE(runtime->status->hw_ptr) % runtime->buffer_size) * stride;
 	advanced = (rptr + buffer_bytes - hw_pos) % buffer_bytes;
@@ -888,65 +954,72 @@ static int hi3798cv200_aiao_publish(struct snd_soc_component *component,
 		       (queued_bytes - (buffer_bytes - AIAO_DMA_GAP))) %
 		      buffer_bytes;
 	dma_wmb();
-	aiao_write(aiao, aiao_tx_reg(aiao, AIAO_TX_BUF_WPTR), pos);
+	aiao_write(aiao, aiao_stream_reg(stream, AIAO_TX_BUF_WPTR), pos);
 	/* EMPTY is a level condition. Rearm it only when scanout has more data;
 	 * ALSA still decides genuine underrun versus normal final-buffer drain.
 	 */
 	if (queued_bytes &&
-	    (aiao_read(aiao, aiao_tx_reg(aiao, AIAO_TX_DSP_CTRL)) & AIAO_TX_ENABLE))
-		aiao_update_bits(aiao, aiao_tx_reg(aiao, AIAO_TX_INT_ENA),
+	    (aiao_read(aiao, aiao_stream_reg(stream, AIAO_TX_DSP_CTRL)) & AIAO_TX_ENABLE))
+		aiao_update_bits(aiao, aiao_stream_reg(stream, AIAO_TX_INT_ENA),
 				 AIAO_TX_INT_EMPTY, AIAO_TX_INT_EMPTY);
 	return 0;
 }
 
 static snd_pcm_uframes_t
 hi3798cv200_aiao_pointer(struct snd_soc_component *component,
-				struct snd_pcm_substream *substream)
+			 struct snd_pcm_substream *substream)
 {
 	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
-	u32 pos = aiao->last_pos;
+	struct aiao_stream *stream = aiao_substream_to_stream(aiao, substream);
+	u32 pos;
 
-	if (!READ_ONCE(aiao->powered) || !aiao->prepared)
-		return aiao->config.frame_bytes ? pos / aiao->config.frame_bytes : 0;
-	pos = aiao_read(aiao, aiao_tx_reg(aiao, AIAO_TX_BUF_RPTR)) &
+	if (!stream)
+		return 0;
+	pos = stream->last_pos;
+	if (!READ_ONCE(aiao->powered) || !stream->prepared)
+		return stream->config.frame_bytes ? pos / stream->config.frame_bytes : 0;
+	pos = aiao_read(aiao, aiao_stream_reg(stream, AIAO_TX_BUF_RPTR)) &
 		AIAO_BUFFER_PTR_MASK;
 
-	if (hi3798cv200_aiao_publish(component, substream, pos))
+	if (hi3798cv200_aiao_publish(stream, substream, pos))
 		return SNDRV_PCM_POS_XRUN;
-	aiao->last_pos = pos;
-	return pos / aiao->config.frame_bytes;
+	stream->last_pos = pos;
+	return pos / stream->config.frame_bytes;
 }
 
 static int hi3798cv200_aiao_ack(struct snd_soc_component *component,
 				struct snd_pcm_substream *substream)
 {
 	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
+	struct aiao_stream *stream = aiao_substream_to_stream(aiao, substream);
 	u32 rptr;
 	snd_pcm_uframes_t appl = READ_ONCE(substream->runtime->control->appl_ptr);
 	snd_pcm_uframes_t frames, offset, count;
 	struct snd_pcm_runtime *runtime = substream->runtime;
 
-	if (!READ_ONCE(aiao->powered) || !aiao->prepared)
+	if (!stream)
+		return -EINVAL;
+	if (!READ_ONCE(aiao->powered) || !stream->prepared)
 		return -ESTRPIPE;
-	if (aiao->packed_area) {
-		frames = appl >= aiao->packed_appl ? appl - aiao->packed_appl :
-			appl + runtime->boundary - aiao->packed_appl;
+	if (stream->packed_area) {
+		frames = appl >= stream->packed_appl ? appl - stream->packed_appl :
+			appl + runtime->boundary - stream->packed_appl;
 		if (frames > runtime->buffer_size)
 			return -EPIPE;
-		offset = aiao->packed_appl % runtime->buffer_size;
+		offset = stream->packed_appl % runtime->buffer_size;
 		count = min(frames, runtime->buffer_size - offset);
-		aiao_expand_6ch(aiao->packed_area + offset * aiao->config.frame_bytes,
+		aiao_expand_6ch(stream->packed_area + offset * stream->config.frame_bytes,
 				runtime->dma_area + frames_to_bytes(runtime, offset),
 				count, runtime->sample_bits / 8);
 		if (frames > count)
-			aiao_expand_6ch(aiao->packed_area, runtime->dma_area,
+			aiao_expand_6ch(stream->packed_area, runtime->dma_area,
 					frames - count, runtime->sample_bits / 8);
-		aiao->packed_appl = appl;
+		stream->packed_appl = appl;
 	}
-	rptr = aiao_read(aiao, aiao_tx_reg(aiao, AIAO_TX_BUF_RPTR)) &
+	rptr = aiao_read(aiao, aiao_stream_reg(stream, AIAO_TX_BUF_RPTR)) &
 		AIAO_BUFFER_PTR_MASK;
 
-	return hi3798cv200_aiao_publish(component, substream, rptr);
+	return hi3798cv200_aiao_publish(stream, substream, rptr);
 }
 
 /* IEC958 control.  It belongs to the S/PDIF PCM device so that alsa-lib's
@@ -1097,13 +1170,96 @@ err_controls:
 	return ret;
 }
 
+static int hi3798cv200_aiao_vol_info(struct snd_kcontrol *kcontrol,
+				     struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = AIAO_VOL_MAX;
+	return 0;
+}
+
+static int hi3798cv200_aiao_vol_get(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
+	unsigned int id = kcontrol->private_value;
+
+	if (id >= AIAO_NUM_DAIS)
+		return -EINVAL;
+	ucontrol->value.integer.value[0] = READ_ONCE(aiao->streams[id].volume);
+	return 0;
+}
+
+static int hi3798cv200_aiao_vol_put(struct snd_kcontrol *kcontrol,
+				    struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
+	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
+	unsigned int id = kcontrol->private_value;
+	long val = ucontrol->value.integer.value[0];
+	struct aiao_stream *stream;
+	unsigned long flags;
+	u8 old_vol;
+
+	if (id >= AIAO_NUM_DAIS || val < 0 || val > AIAO_VOL_MAX)
+		return -EINVAL;
+	stream = &aiao->streams[id];
+
+	spin_lock_irqsave(&aiao->reg_lock, flags);
+	old_vol = stream->volume;
+	stream->volume = val;
+	if (READ_ONCE(aiao->powered) && stream->config.valid &&
+	    !(stream->config.spdif &&
+	      (stream->config.cs[0] & IEC958_AES0_NONAUDIO))) {
+		u32 tx_dsp = aiao_stream_reg(stream, AIAO_TX_DSP_CTRL);
+		u32 en = aiao_read(aiao, tx_dsp) & AIAO_TX_ENABLE;
+		u32 dsp_ctrl = aiao_dsp_ctrl_value(&stream->config, stream->volume);
+
+		stream->config.dsp_ctrl = dsp_ctrl;
+		aiao_write(aiao, tx_dsp, dsp_ctrl | en);
+	}
+	spin_unlock_irqrestore(&aiao->reg_lock, flags);
+	return old_vol != val;
+}
+
+#define AIAO_VOL_KCTL(ctl_name, dai_idx) \
+	{ \
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
+		.name = ctl_name, \
+		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | \
+			  SNDRV_CTL_ELEM_ACCESS_TLV_READ, \
+		.info = hi3798cv200_aiao_vol_info, \
+		.get = hi3798cv200_aiao_vol_get, \
+		.put = hi3798cv200_aiao_vol_put, \
+		.tlv = { .p = aiao_vol_tlv }, \
+		.private_value = dai_idx, \
+	}
+
+static const struct snd_kcontrol_new hi3798cv200_aiao_vol_controls[] = {
+	AIAO_VOL_KCTL("Analog Playback Volume", 0),
+	AIAO_VOL_KCTL("HDMI Playback Volume", 1),
+	AIAO_VOL_KCTL("S/PDIF Playback Volume", 2),
+};
+
 static int hi3798cv200_aiao_component_suspend(struct snd_soc_component *component)
 {
 	struct hi3798cv200_aiao *aiao = dev_get_drvdata(component->dev);
+	unsigned int i;
+	int ret = 0;
 
 	/* ASoC has already suspended the PCM, including a paused/prepared one. */
-	aiao->prepared = false;
-	return aiao_stop_tx(aiao);
+	for (i = 0; i < AIAO_NUM_DAIS; i++) {
+		int err;
+
+		aiao->streams[i].prepared = false;
+		err = aiao_stop_stream(&aiao->streams[i]);
+		if (err && !ret)
+			ret = err;
+	}
+	return ret;
 }
 
 static int hi3798cv200_aiao_component_resume(struct snd_soc_component *component)
@@ -1116,6 +1272,8 @@ static int hi3798cv200_aiao_component_resume(struct snd_soc_component *component
 
 static const struct snd_soc_component_driver hi3798cv200_aiao_component = {
 	.name = "hi3798cv200-aiao",
+	.controls = hi3798cv200_aiao_vol_controls,
+	.num_controls = ARRAY_SIZE(hi3798cv200_aiao_vol_controls),
 	.suspend = hi3798cv200_aiao_component_suspend,
 	.resume = hi3798cv200_aiao_component_resume,
 	.open = hi3798cv200_aiao_open,
@@ -1156,31 +1314,16 @@ static const struct snd_pcm_hw_constraint_list aiao_hdmi_channel_list = {
 static int hi3798cv200_aiao_dai_startup(struct snd_pcm_substream *substream,
 					struct snd_soc_dai *dai)
 {
-	struct hi3798cv200_aiao *aiao = snd_soc_dai_get_drvdata(dai);
-
 	switch (dai->id) {
 	case 0:
-		aiao->tx_channel = aiao->analog_tx_channel;
-		aiao->hdmi_stream = false;
-		aiao->spdif_stream = false;
-		break;
-	case 1:
-		aiao->tx_channel = aiao->hdmi_tx_channel;
-		aiao->hdmi_stream = true;
-		aiao->spdif_stream = false;
-		if (aiao->hdmi_tx_channel == 3)
-			return snd_pcm_hw_constraint_list(substream->runtime, 0,
-				SNDRV_PCM_HW_PARAM_CHANNELS, &aiao_hdmi_channel_list);
-		break;
 	case 2:
-		aiao->tx_channel = aiao->spdif_tx_channel;
-		aiao->hdmi_stream = false;
-		aiao->spdif_stream = true;
-		break;
+		return 0;
+	case 1:
+		return snd_pcm_hw_constraint_list(substream->runtime, 0,
+			SNDRV_PCM_HW_PARAM_CHANNELS, &aiao_hdmi_channel_list);
 	default:
 		return -EINVAL;
 	}
-	return 0;
 }
 
 static const struct snd_soc_dai_ops hi3798cv200_aiao_dai_ops = {
@@ -1232,16 +1375,16 @@ static struct snd_soc_dai_driver hi3798cv200_aiao_dais[] = {
 	},
 };
 
-static bool hi3798cv200_aiao_ack_tx0(struct hi3798cv200_aiao *aiao,
-					     u32 raw)
+static bool hi3798cv200_aiao_ack_stream(struct aiao_stream *stream, u32 raw)
 {
+	struct hi3798cv200_aiao *aiao = stream->aiao;
 	u32 top_raw = 0, top_status = 0, status = 0;
 	unsigned int attempt;
-	u32 tx_int_clr = aiao_tx_reg(aiao, AIAO_TX_INT_CLR);
-	u32 tx_int_raw = aiao_tx_reg(aiao, AIAO_TX_INT_RAW);
-	u32 tx_int_status = aiao_tx_reg(aiao, AIAO_TX_INT_STATUS);
-	u32 tx_int_ena = aiao_tx_reg(aiao, AIAO_TX_INT_ENA);
-	u32 top_irq = aiao_tx_top_irq(aiao);
+	u32 tx_int_clr = aiao_stream_reg(stream, AIAO_TX_INT_CLR);
+	u32 tx_int_raw = aiao_stream_reg(stream, AIAO_TX_INT_RAW);
+	u32 tx_int_status = aiao_stream_reg(stream, AIAO_TX_INT_STATUS);
+	u32 tx_int_ena = aiao_stream_reg(stream, AIAO_TX_INT_ENA);
+	u32 top_irq = aiao_stream_top_irq(stream);
 
 	/* An empty ring immediately reasserts EMPTY after W1C. Consume that
 	 * notification once, then let period_elapsed handle drain/XRUN and
@@ -1263,9 +1406,9 @@ static bool hi3798cv200_aiao_ack_tx0(struct hi3798cv200_aiao *aiao,
 	aiao_write(aiao, tx_int_ena, 0);
 	aiao_update_bits(aiao, AIAO_INT_ENA, top_irq, 0);
 	dev_err_ratelimited(aiao->dev,
-				   "AIAO TX%u IRQ stayed active after %u acks; masked top=%08x/%08x tx=%08x/%08x\n",
-				   aiao->tx_channel, AIAO_IRQ_ACK_RETRIES,
-				   top_raw, top_status, raw, status);
+			    "AIAO TX%u IRQ stayed active after %u acks; masked top=%08x/%08x tx=%08x/%08x\n",
+			    stream->tx_channel, AIAO_IRQ_ACK_RETRIES,
+			    top_raw, top_status, raw, status);
 	return false;
 }
 
@@ -1273,9 +1416,9 @@ static irqreturn_t hi3798cv200_aiao_irq(int irq, void *data)
 {
 	struct hi3798cv200_aiao *aiao = data;
 	struct snd_pcm_substream *substream;
-	u32 top, raw, unknown;
+	u32 top, raw, unknown, known_irqs = 0;
 	bool handled = false, acked;
-	u32 top_irq = aiao_tx_top_irq(aiao);
+	unsigned int i;
 
 	if (!READ_ONCE(aiao->powered))
 		return IRQ_NONE;
@@ -1283,13 +1426,20 @@ static irqreturn_t hi3798cv200_aiao_irq(int irq, void *data)
 	top = aiao_read(aiao, AIAO_INT_STATUS);
 	if (!top)
 		return IRQ_NONE;
-	if (top & top_irq) {
+
+	for (i = 0; i < AIAO_NUM_DAIS; i++) {
+		struct aiao_stream *stream = &aiao->streams[i];
+		u32 top_irq = aiao_stream_top_irq(stream);
+
+		known_irqs |= top_irq;
+		if (!(top & top_irq))
+			continue;
 		handled = true;
-		raw = aiao_read(aiao, aiao_tx_reg(aiao, AIAO_TX_INT_RAW));
-		acked = hi3798cv200_aiao_ack_tx0(aiao, raw);
+		raw = aiao_read(aiao, aiao_stream_reg(stream, AIAO_TX_INT_RAW));
+		acked = hi3798cv200_aiao_ack_stream(stream, raw);
 		if (!acked || (raw & (AIAO_TX_INT_PERIOD | AIAO_TX_INT_EMPTY))) {
 			rcu_read_lock();
-			substream = rcu_dereference(aiao->substream);
+			substream = rcu_dereference(stream->substream);
 			if (substream && snd_pcm_running(substream)) {
 				if (acked)
 					snd_pcm_period_elapsed(substream);
@@ -1300,12 +1450,12 @@ static irqreturn_t hi3798cv200_aiao_irq(int irq, void *data)
 		}
 	}
 
-	unknown = top & ~top_irq;
+	unknown = top & ~known_irqs;
 	if (unknown) {
 		aiao_update_bits(aiao, AIAO_INT_ENA, unknown, 0);
 		dev_warn_ratelimited(aiao->dev,
-					     "masked unowned AIAO top interrupt 0x%08x\n",
-					     unknown);
+				     "masked unowned AIAO top interrupt 0x%08x\n",
+				     unknown);
 		handled = true;
 	}
 
@@ -1315,6 +1465,7 @@ static irqreturn_t hi3798cv200_aiao_irq(int irq, void *data)
 static int aiao_power_on(struct hi3798cv200_aiao *aiao)
 {
 	u32 val;
+	unsigned int i;
 	int ret, reset_ret;
 
 	if (READ_ONCE(aiao->powered))
@@ -1355,10 +1506,15 @@ static int aiao_power_on(struct hi3798cv200_aiao *aiao)
 
 	aiao_update_bits(aiao, AIAO_OUTSTANDING, AIAO_OUTSTANDING_MASK, 2);
 	aiao_write(aiao, AIAO_INT_ENA, 0);
-	aiao_write(aiao, aiao_tx_reg(aiao, AIAO_TX_INT_ENA), 0);
-	aiao_write(aiao, aiao_tx_reg(aiao, AIAO_TX_INT_CLR), AIAO_TX_INT_ALL);
-	aiao_restore_tx_config(aiao);
-	aiao->stop_error = 0;
+	for (i = 0; i < AIAO_NUM_DAIS; i++) {
+		struct aiao_stream *stream = &aiao->streams[i];
+
+		aiao_write(aiao, aiao_stream_reg(stream, AIAO_TX_INT_ENA), 0);
+		aiao_write(aiao, aiao_stream_reg(stream, AIAO_TX_INT_CLR),
+			   AIAO_TX_INT_ALL);
+		aiao_restore_stream_config(stream);
+		stream->stop_error = 0;
+	}
 	WRITE_ONCE(aiao->powered, true);
 	return 0;
 
@@ -1374,19 +1530,23 @@ assert_reset:
 static int hi3798cv200_aiao_suspend_late(struct device *dev)
 {
 	struct hi3798cv200_aiao *aiao = dev_get_drvdata(dev);
+	unsigned int i;
 	int ret;
 
 	if (!READ_ONCE(aiao->powered))
 		return 0;
 	/* An ignore_suspend link must not silently lose an active DMA stream. */
-	if (rcu_access_pointer(aiao->substream))
-		return -EBUSY;
+	for (i = 0; i < AIAO_NUM_DAIS; i++)
+		if (rcu_access_pointer(aiao->streams[i].substream))
+			return -EBUSY;
 
 	/* All cards have completed their normal ASoC/PCM suspend callbacks. */
-	aiao->prepared = false;
-	ret = aiao_stop_tx(aiao);
-	if (ret)
-		return ret;
+	for (i = 0; i < AIAO_NUM_DAIS; i++) {
+		aiao->streams[i].prepared = false;
+		ret = aiao_stop_stream(&aiao->streams[i]);
+		if (ret)
+			return ret;
+	}
 
 	/* Never wait for period_elapsed while holding reg_lock/ALSA's lock. */
 	WRITE_ONCE(aiao->powered, false);
@@ -1422,11 +1582,13 @@ static const struct dev_pm_ops hi3798cv200_aiao_pm_ops = {
 static void hi3798cv200_aiao_disable(void *data)
 {
 	struct hi3798cv200_aiao *aiao = data;
+	unsigned int i;
 	int ret;
 
 	if (!READ_ONCE(aiao->powered))
 		return;
-	aiao_stop_tx(aiao);
+	for (i = 0; i < AIAO_NUM_DAIS; i++)
+		aiao_stop_stream(&aiao->streams[i]);
 	WRITE_ONCE(aiao->powered, false);
 	synchronize_irq(aiao->irq);
 	synchronize_rcu();
@@ -1442,6 +1604,7 @@ static int hi3798cv200_aiao_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct hi3798cv200_aiao *aiao;
 	bool gk6323, mv310_like;
+	unsigned int i;
 	int ret;
 
 	aiao = devm_kzalloc(dev, sizeof(*aiao), GFP_KERNEL);
@@ -1454,16 +1617,15 @@ static int hi3798cv200_aiao_probe(struct platform_device *pdev)
 					     "hisilicon,hi3798mv310-aiao") ||
 		     gk6323;
 	spin_lock_init(&aiao->reg_lock);
-	aiao->tx_channel = 0;
+	aiao->analog_tx_channel = 0;
 	ret = device_property_read_u32(dev, "hisilicon,tx-channel",
-					      &aiao->tx_channel);
+				       &aiao->analog_tx_channel);
 	if (ret && ret != -EINVAL)
 		return dev_err_probe(dev, ret, "failed to read TX channel\n");
-	if (aiao->tx_channel > 3)
+	if (aiao->analog_tx_channel > 3)
 		return dev_err_probe(dev, -EINVAL, "invalid TX channel %u\n",
-				     aiao->tx_channel);
+				     aiao->analog_tx_channel);
 
-	aiao->analog_tx_channel = aiao->tx_channel;
 	/* BSP drv_ao_op.c:64-78: S40/CV200 HDMI is TX3, S28/MV310/GK6323 TX2. */
 	aiao->hdmi_tx_channel = mv310_like ? 2 : 3;
 	/* BSP SndOpGetPort maps the logical consumer S/PDIF output to
@@ -1486,6 +1648,17 @@ static int hi3798cv200_aiao_probe(struct platform_device *pdev)
 	if (aiao->spdif_pad > 3)
 		return dev_err_probe(dev, -EINVAL, "invalid S/PDIF pad %u\n",
 				     aiao->spdif_pad);
+
+	for (i = 0; i < AIAO_NUM_DAIS; i++) {
+		aiao->streams[i].aiao = aiao;
+		aiao->streams[i].dai_id = i;
+		aiao->streams[i].volume = AIAO_VOL_0DB;
+	}
+	aiao->streams[0].tx_channel = aiao->analog_tx_channel;
+	aiao->streams[1].tx_channel = aiao->hdmi_tx_channel;
+	aiao->streams[1].hdmi_stream = true;
+	aiao->streams[2].tx_channel = aiao->spdif_tx_channel;
+	aiao->streams[2].spdif_stream = true;
 
 	aiao->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(aiao->base))
