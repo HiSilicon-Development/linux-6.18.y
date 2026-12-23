@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/hisilicon,hi3798-tde.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: HiSilicon Hi3798 and Goke GK6323V100C Two-Dimensional Engine
+
+maintainers:
+  - Wei Xu <xuwei5@hisilicon.com>
+
+description: |
+  The TDE performs DMA blits between image buffers. On Hi3798MV310 and
+  GK6323V100C the TDE and GFX2D compositor use the same register aperture,
+  interrupt and core reset, and form a single hardware device.
+
+properties:
+  compatible:
+    enum:
+      - hisilicon,hi3798cv200-tde
+      - hisilicon,hi3798mv310-tde
+      - goke,gk6323v100c-tde
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    minItems: 1
+    items:
+      - description: TDE core clock
+      - description: TDE SMMU clock
+
+  clock-names:
+    minItems: 1
+    items:
+      - const: core
+      - const: smmu
+
+  resets:
+    minItems: 1
+    items:
+      - description: TDE core reset
+      - description: TDE SMMU reset
+
+  reset-names:
+    minItems: 1
+    items:
+      - const: core
+      - const: smmu
+
+  hisilicon,crg:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: CRG syscon with the TDE core reset completion status.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - resets
+  - reset-names
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: hisilicon,hi3798cv200-tde
+    then:
+      properties:
+        clocks:
+          maxItems: 1
+        clock-names:
+          maxItems: 1
+        resets:
+          maxItems: 1
+        reset-names:
+          maxItems: 1
+        hisilicon,crg: false
+    else:
+      properties:
+        clocks:
+          minItems: 2
+        clock-names:
+          minItems: 2
+        resets:
+          minItems: 2
+        reset-names:
+          minItems: 2
+      required:
+        - hisilicon,crg
+
+additionalProperties: false

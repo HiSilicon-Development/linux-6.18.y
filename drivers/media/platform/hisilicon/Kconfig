@@ -151,6 +151,23 @@ config VIDEO_HISTB_PNG
 	  To compile this driver as a module, choose M here. The module will be
 	  called histb-png.
 
+config VIDEO_HISTB_TDE
+	tristate "HiSilicon HiSTB 2D blitter"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
+	depends on HAS_DMA && OF
+	select MFD_SYSCON
+	select V4L2_MEM2MEM_DEV
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Use the TDE on Hi3798CV200, Hi3798MV310 and GK6323V100C to
+	  copy or crop packed BGRA8888 and RGB565 images between V4L2
+	  memory-to-memory queues. In-place copies, scaling, format conversion
+	  and multilayer composition are not supported.
+
+	  To compile this driver as a module, choose M here. The module will
+	  be called histb-tde.
+
 config DVB_HISTB_DMX
 	tristate "HiSilicon HiSTB transport stream demultiplexer"
 	depends on DVB_PLATFORM_DRIVERS
