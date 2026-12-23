@@ -1283,7 +1283,7 @@ config SND_SOC_HDA
 
 config SND_SOC_HI3798CV200_TIANLAI
 	tristate "HiSilicon Hi3798CV200 Tianlai DAC"
-	depends on ARCH_HISI || COMPILE_TEST
+	depends on ARCH_HISI || ARCH_GOKE || COMPILE_TEST
 	depends on OF
 	select MFD_SYSCON
 	help

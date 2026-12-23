@@ -511,8 +511,10 @@ static int hi3798cv200_tianlai_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to assert DAC reset\n");
 
-	tianlai->is_v730 = !!of_device_is_compatible(dev->of_node,
-						     "hisilicon,hi3798mv310-tianlai-codec");
+	tianlai->is_v730 = of_device_is_compatible(dev->of_node,
+						   "hisilicon,hi3798mv310-tianlai-codec") ||
+			   of_device_is_compatible(dev->of_node,
+						   "goke,gk6323v100c-tianlai-codec");
 	tianlai->rate = 48000;
 	tianlai->muted = true;
 	mutex_init(&tianlai->lock);
@@ -525,6 +527,7 @@ static int hi3798cv200_tianlai_probe(struct platform_device *pdev)
 static const struct of_device_id hi3798cv200_tianlai_of_match[] = {
 	{ .compatible = "hisilicon,hi3798cv200-tianlai-codec" },
 	{ .compatible = "hisilicon,hi3798mv310-tianlai-codec" },
+	{ .compatible = "goke,gk6323v100c-tianlai-codec" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, hi3798cv200_tianlai_of_match);
