@@ -2896,10 +2896,11 @@ static int histb_hdmi_hdcp_init(struct platform_device *pdev,
 	if (cipher) {
 		if (resource_size(cipher) < 0x4000)
 			return -EINVAL;
-		io->cipher = devm_ioremap_resource(hdmi->dev, cipher);
-		if (IS_ERR(io->cipher))
-			return PTR_ERR(io->cipher);
-		hdmi->cipher_reset = devm_reset_control_get_exclusive(hdmi->dev, "cipher");
+		io->cipher = devm_ioremap(hdmi->dev, cipher->start,
+					  resource_size(cipher));
+		if (!io->cipher)
+			return -ENOMEM;
+		hdmi->cipher_reset = devm_reset_control_get_shared(hdmi->dev, "cipher");
 		if (IS_ERR(hdmi->cipher_reset))
 			return PTR_ERR(hdmi->cipher_reset);
 		hdmi->hdcp14 = histb_hdcp14_create(io);
